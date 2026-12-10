@@ -1,0 +1,435 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>iPad IDE PWA Blueprint</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      line-height: 1.6;
+      max-width: 900px;
+      margin: 0 auto;
+      padding: 2rem;
+      color: #1a1a2e;
+      background: #fafafa;
+    }
+    h1, h2, h3, h4 { color: #0d1b2a; margin-top: 2rem; }
+    h1 { border-bottom: 2px solid #0077cc; padding-bottom: 0.5rem; }
+    h2 { border-bottom: 1px solid #ddd; padding-bottom: 0.3rem; }
+    code { background: #e8e8e8; padding: 0.15rem 0.4rem; border-radius: 3px; font-size: 0.9em; }
+    pre { background: #1e1e1e; color: #d4d4d4; padding: 1rem; border-radius: 6px; overflow-x: auto; }
+    pre code { background: none; padding: 0; color: inherit; }
+    table { width: 100%; border-collapse: collapse; margin: 1rem 0; }
+    th, td { border: 1px solid #ddd; padding: 0.75rem; text-align: left; }
+    th { background: #f0f0f0; }
+    tr:nth-child(even) { background: #fafafa; }
+    ul { padding-left: 1.5rem; }
+    li { margin: 0.4rem 0; }
+    .task-list { list-style: none; padding-left: 0; }
+    .task-list li { display: flex; align-items: center; gap: 0.5rem; }
+    .task-list input[type=checkbox] { width: 1.2rem; height: 1.2rem; }
+    a { color: #0077cc; text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .toc { background: #fff; border: 1px solid #ddd; border-radius: 6px; padding: 1.5rem; margin-bottom: 2rem; }
+    .toc ul { list-style: none; padding-left: 1rem; }
+    .toc a { display: block; padding: 0.3rem 0; color: #333; }
+    .toc a:hover { color: #0077cc; }
+    hr { border: none; border-top: 1px solid #ddd; margin: 2rem 0; }
+    .badge { display: inline-block; background: #0077cc; color: white; padding: 0.2rem 0.5rem; border-radius: 3px; font-size: 0.8rem; margin-right: 0.5rem; }
+    .phase { background: #e8f4fd; border-left: 4px solid #0077cc; padding: 1rem; margin: 1rem 0; border-radius: 0 6px 6px 0; }
+  </style>
+</head>
+<body>
+  <h1>iPad IDE PWA - Implementation Blueprint</h1>
+  <p><strong>Target:</strong> iPad 7/8 (1024×768, 1180×820) | <strong>Deploy:</strong> GitHub Pages | <strong>Auth:</strong> GitHub OAuth + PKCE</p>
+  <div style="margin-bottom: 1.5rem;">
+    <a href="blueprint.html" download="ipad-ide-blueprint.html" style="
+      display: inline-block;
+      background: #0077cc;
+      color: white;
+      padding: 0.75rem 1.5rem;
+      border-radius: 6px;
+      text-decoration: none;
+      font-weight: 600;
+      font-size: 1rem;
+    ">⬇ Download Blueprint (HTML)</a>
+    <a href=".kilo/plans/1796926335691-ipad-ide-pwa-blueprint.md" download="ipad-ide-blueprint.md" style="
+      display: inline-block;
+      background: #28a745;
+      color: white;
+      padding: 0.75rem 1.5rem;
+      border-radius: 6px;
+      text-decoration: none;
+      font-weight: 600;
+      font-size: 1rem;
+      margin-left: 1rem;
+    ">⬇ Download Blueprint (Markdown)</a>
+  </div>
+
+  <div class="toc">
+    <h2>Table of Contents</h2>
+    <ul>
+      <li><a href="#architecture-overview">Architecture Overview</a></li>
+      <li><a href="#technology-stack">Technology Stack</a></li>
+      <li><a href="#project-structure">Project Structure</a></li>
+      <li><a href="#key-components">Key Components</a></li>
+      <li><a href="#ipad-optimizations">iPad-Specific Optimizations</a></li>
+      <li><a href="#build-configuration">Build Configuration</a></li>
+      <li><a href="#github-oauth-setup">GitHub OAuth App Setup</a></li>
+      <li><a href="#deployment">Deployment (GitHub Pages)</a></li>
+      <li><a href="#security">Security Considerations</a></li>
+      <li><a href="#implementation-phases">Implementation Task List (8 Phases)</a></li>
+      <li><a href="#validation">Validation Checklist</a></li>
+    </ul>
+  </div>
+
+  <section id="architecture-overview">
+    <h2>Architecture Overview</h2>
+    <pre><code>┌─────────────────────────────────────────────────────────────────┐
+│                      Browser (iPad Safari)                       │
+├─────────────────────────────────────────────────────────────────┤
+│  Service Worker (Cache API)                                      │
+│  ├── App Shell (HTML/CSS/JS) - Cached offline                   │
+│  ├── CodeMirror 6 bundles - Cached offline                      │
+│  └── Language packs - Cached on demand                          │
+├─────────────────────────────────────────────────────────────────┤
+│  Main Thread (UI)                                                │
+│  ├── Lit Components (Shell, Tabs, Explorer, Editor, Status)     │
+│  ├── CodeMirror 6 Editor Instances (per tab)                    │
+│  ├── GitHub OAuth (PKCE) + API Client                           │
+│  ├── OPFS File System Manager                                   │
+│  └── Project State Manager (active repo, tabs, unsaved changes) │
+├─────────────────────────────────────────────────────────────────┤
+│  Web Workers                                                      │
+│  ├── Rust Compiler Worker (wasm-pack + webpack)                 │
+│  ├── Pyodide Worker (Python execution)                          │
+│  └── CodeMirror WebWorker (optional parsing offload)            │
+├─────────────────────────────────────────────────────────────────┤
+│  Origin Private File System (OPFS)                               │
+│  └── /projects/{owner}/{repo}/ - mirrored repo structure        │
+└─────────────────────────────────────────────────────────────────┘</code></pre>
+  </section>
+
+  <section id="technology-stack">
+    <h2>Technology Stack</h2>
+    <table>
+      <tr><th>Layer</th><th>Choice</th><th>Rationale</th></tr>
+      <tr><td>Editor</td><td>CodeMirror 6</td><td>Lightweight (~200KB), modular, excellent mobile touch, Tree-sitter via Lezer</td></tr>
+      <tr><td>UI</td><td>Vanilla TS + Lit 3</td><td>~5KB, Web Components, Shadow DOM, no VDOM overhead, fast on iPad</td></tr>
+      <tr><td>File System</td><td>OPFS</td><td>Native file handles, sandboxed, fast, persists across sessions</td></tr>
+      <tr><td>Auth</td><td>GitHub OAuth 2.0 + PKCE</td><td>Secure, works on static hosting, tokens in memory only</td></tr>
+      <tr><td>Deployment</td><td>GitHub Pages</td><td>Free, custom domain support, automatic HTTPS</td></tr>
+      <tr><td>Rust → WASM</td><td>wasm-pack + webpack in Web Worker</td><td>True browser compilation, no backend needed</td></tr>
+      <tr><td>Python</td><td>Pyodide 0.26+</td><td>Full CPython, NumPy/Pandas, micropip for packages</td></tr>
+      <tr><td>Language Packs</td><td>@codemirror/lang-*</td><td>Official, tree-shakable, maintained</td></tr>
+      <tr><td>State</td><td>Lit reactive + custom stores</td><td>Simple, no external deps</td></tr>
+    </table>
+  </section>
+
+  <section id="project-structure">
+    <h2>Project Structure</h2>
+    <pre><code>ipad-ide/
+├── public/
+│   ├── index.html                 # PWA entry point
+│   ├── manifest.json              # PWA manifest
+│   ├── sw.js                      # Service Worker
+│   ├── offline.html               # Offline fallback
+│   └── icons/                     # PWA icons (192, 512, maskable)
+├── src/
+│   ├── main.ts                    # App bootstrap
+│   ├── components/
+│   │   ├── ide-shell.ts           # Root layout (header, sidebar, editor, status)
+│   │   ├── tab-bar.ts             # Horizontal tabs with overflow menu
+│   │   ├── file-explorer.ts       # Tree view with rename/delete/create
+│   │   ├── editor-tab.ts          # CodeMirror 6 wrapper per tab
+│   │   ├── status-bar.ts          # Git status, language, line/col, sync state
+│   │   ├── project-switcher.ts    # Dropdown to switch repos
+│   │   ├── auth-gate.ts           # OAuth login screen
+│   │   ├── project-creator.ts     # New project modal with templates
+│   │   ├── rust-compiler-panel.ts # WASM compile output + run
+│   │   ├── python-repl-panel.ts   # Pyodide REPL + output
+│   │   └── confirm-dialog.ts      # Reusable confirm dialogs
+│   ├── services/
+│   │   ├── github-auth.ts         # PKCE OAuth flow, token management
+│   │   ├── github-api.ts          # REST/GraphQL client (repos, files, commits)
+│   │   ├── opfs-manager.ts        # OPFS CRUD, sync, watch
+│   │   ├── project-store.ts       # Active project state, tabs, unsaved map
+│   │   ├── sync-engine.ts         # Bidirectional GitHub ↔ OPFS sync
+│   │   ├── rust-compiler.ts       # Web Worker wasm-pack orchestration
+│   │   ├── pyodide-manager.ts     # Pyodide init, micropip, execution
+│   │   └── language-registry.ts   # Dynamic CodeMirror language loading
+│   ├── workers/
+│   │   ├── rust-compiler.worker.ts  # wasm-pack compilation logic
+│   │   ├── pyodide.worker.ts        # Python execution sandbox
+│   │   └── cm-parser.worker.ts      # Optional CodeMirror parsing offload
+│   ├── styles/
+│   │   ├── global.css             # CSS custom properties, reset
+│   │   ├── layout.css             # Grid/flex layout for iPad sizes
+│   │   ├── components.css         # Component-scoped styles
+│   │   └── codemirror-theme.css   # Custom VS Code Dark+ theme
+│   └── types/
+│       ├── github.ts              # GitHub API types
+│       ├── project.ts             # Project, File, Tab types
+│       └── worker-messages.ts     # Worker protocol types
+├── templates/
+│   ├── blank/
+│   ├── html-css-js/
+│   ├── typescript/
+│   ├── python/
+│   └── rust/
+├── package.json
+├── tsconfig.json
+├── vite.config.ts
+├── .github/workflows/deploy-pages.yml
+└── README.md</code></pre>
+  </section>
+
+  <section id="key-components">
+    <h2>Key Components</h2>
+
+    <h3>1. Authentication Gate (<code>auth-gate.ts</code>)</h3>
+    <p>PKCE OAuth 2.0 flow for GitHub:</p>
+    <ol>
+      <li>Generate <code>code_verifier</code> (128-char random) + <code>code_challenge</code> (S256)</li>
+      <li>Store verifier in <code>sessionStorage</code></li>
+      <li>Redirect to GitHub authorize endpoint with PKCE params</li>
+      <li>GitHub redirects to <code>/callback.html?code={auth_code}</code></li>
+      <li>Callback exchanges code for token via GitHub API (client-side)</li>
+      <li>Store access_token in memory (never localStorage)</li>
+      <li>Redirect to app with token in hash fragment</li>
+    </ol>
+
+    <h3>2. Project Creator (<code>project-creator.ts</code>)</h3>
+    <p><strong>Flow A (GitHub First):</strong> Create repo → clone to OPFS → open</p>
+    <p><strong>Flow B (Local First):</strong> Template → OPFS → publish to GitHub</p>
+    <p><strong>Templates:</strong> blank, html-css-js, typescript, python, rust</p>
+
+    <h3>3. File Explorer (<code>file-explorer.ts</code>)</h3>
+    <ul>
+      <li>Virtualized tree (render only visible nodes)</li>
+      <li>Context menu: New File, New Folder, Rename, Delete, Duplicate</li>
+      <li>Git status badges (M, A, D, ?) via sync-engine</li>
+      <li>Keyboard + touch navigation</li>
+    </ul>
+
+    <h3>4. Tab Bar (<code>tab-bar.ts</code>)</h3>
+    <ul>
+      <li>Landscape: Full horizontal tabs, min-width 120px, max 8 visible</li>
+      <li>Portrait: Overflow menu after 5 tabs</li>
+      <li>Unsaved indicator: <code>●</code> dot</li>
+      <li>Context menu: Close, Close Others, Close Right, Copy Path</li>
+    </ul>
+
+    <h3>5. Editor Tab (<code>editor-tab.ts</code>)</h3>
+    <p>CodeMirror 6 with dynamic language loading:</p>
+    <pre><code>const langPackMap = {
+  'html': () => import('@codemirror/lang-html').then(m => m.html()),
+  'css': () => import('@codemirror/lang-css').then(m => m.css()),
+  'javascript': () => import('@codemirror/lang-javascript').then(m => m.javascript()),
+  'typescript': () => import('@codemirror/lang-javascript').then(m => m.javascript({typescript: true})),
+  'php': () => import('@codemirror/lang-php').then(m => m.php()),
+  'python': () => import('@codemirror/lang-python').then(m => m.python()),
+  'rust': () => import('@codemirror/lang-rust').then(m => m.rust()),
+}</code></pre>
+
+    <h3>6. Sync Engine (<code>sync-engine.ts</code>)</h3>
+    <p><strong>Pull:</strong> GitHub API tree diff → OPFS write → manifest update</p>
+    <p><strong>Push:</strong> Stage files → create blobs → create tree → create commit → update ref</p>
+    <p><strong>Conflicts:</strong> Show diff, offer merge/overwrite; offline queue in IndexedDB</p>
+
+    <h3>7. Rust Compiler (Worker)</h3>
+    <p>Web Worker runs wasm-pack + webpack with memfs virtual FS, outputs WASM + JS glue</p>
+
+    <h3>8. Pyodide Manager (Worker)</h3>
+    <p>Loads Pyodide from CDN, pre-installs numpy/pandas/matplotlib via micropip, REPL protocol</p>
+  </section>
+
+  <section id="ipad-optimizations">
+    <h2>iPad-Specific Optimizations</h2>
+    <ul>
+      <li><strong>Viewport:</strong> <code>viewport-fit=cover</code>, <code>apple-mobile-web-app-capable</code></li>
+      <li><strong>Touch targets:</strong> 44×44pt minimum (Apple HIG)</li>
+      <li><strong>Virtual keyboard:</strong> Visual Viewport API for dynamic layout adjustment</li>
+      <li><strong>Split View/Slide Over:</strong> CSS Grid with <code>minmax(0, 1fr)</code>, collapsible sidebar</li>
+      <li><strong>Landscape/Portrait:</strong> Adaptive tab bar, fluid grid layout</li>
+    </ul>
+  </section>
+
+  <section id="build-configuration">
+    <h2>Build Configuration (<code>vite.config.ts</code>)</h2>
+    <pre><code>export default defineConfig({
+  root: 'src',
+  publicDir: '../public',
+  build: {
+    outDir: '../dist',
+    minify: 'esbuild',
+    target: 'es2022',
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          'vendor-codemirror': ['@codemirror/state', '@codemirror/view', '@codemirror/language'],
+          'vendor-lit': ['lit'],
+          'vendor-github': ['@octokit/rest'],
+        },
+      },
+    },
+    worker: { format: 'es' },
+  },
+  optimizeDeps: { exclude: ['@codemirror/*'] },
+});</code></pre>
+  </section>
+
+  <section id="github-oauth-setup">
+    <h2>GitHub OAuth App Setup</h2>
+    <ol>
+      <li>Create OAuth App at <a href="https://github.com/settings/developers" target="_blank">github.com/settings/developers</a></li>
+      <li>Homepage URL: <code>https://&lt;username&gt;.github.io/ipad-ide/</code></li>
+      <li>Callback URL: <code>https://&lt;username&gt;.github.io/ipad-ide/callback.html</code></li>
+      <li>Scopes: <code>repo</code> (full control of private repositories)</li>
+      <li>Store Client ID in <code>public/config.json</code></li>
+    </ol>
+  </section>
+
+  <section id="deployment">
+    <h2>Deployment (GitHub Pages)</h2>
+    <p>Workflow: <code>.github/workflows/deploy-pages.yml</code></p>
+    <pre><code>name: Deploy to GitHub Pages
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '20', cache: 'npm' }
+      - run: npm ci
+      - run: npm run build
+      - uses: actions/upload-pages-artifact@v3
+        with: { path: './dist' }
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/deploy-pages@v4</code></pre>
+  </section>
+
+  <section id="security">
+    <h2>Security Considerations</h2>
+    <table>
+      <tr><th>Risk</th><th>Mitigation</th></tr>
+      <tr><td>Token leakage</td><td>Access token only in memory, never localStorage/IndexedDB</td></tr>
+      <tr><td>XSS via user code</td><td>Sanitize HTML preview in sandboxed iframe</td></tr>
+      <tr><td>Malicious repo content</td><td>Validate file paths, prevent directory traversal in OPFS</td></tr>
+      <tr><td>PKCE downgrade</td><td>Enforce <code>code_challenge_method=S256</code></td></tr>
+      <tr><td>Supply chain</td><td>Pin dependencies, npm audit, dependabot</td></tr>
+    </table>
+  </section>
+
+  <section id="implementation-phases">
+    <h2>Implementation Task List (8 Phases)</h2>
+
+    <div class="phase">
+      <h3>Phase 1: Foundation</h3>
+      <ul class="task-list">
+        <li><input type="checkbox" disabled> Project scaffolding: Vite, TypeScript, Lit, ESLint, Prettier</li>
+        <li><input type="checkbox" disabled> PWA shell: index.html, manifest.json, Service Worker</li>
+        <li><input type="checkbox" disabled> GitHub OAuth PKCE flow (auth-gate, callback.html, github-auth.ts)</li>
+        <li><input type="checkbox" disabled> Basic layout: ide-shell with header, sidebar, editor area, status bar</li>
+        <li><input type="checkbox" disabled> Deploy to GitHub Pages (verify PWA installability)</li>
+      </ul>
+    </div>
+
+    <div class="phase">
+      <h3>Phase 2: Core Editor</h3>
+      <ul class="task-list">
+        <li><input type="checkbox" disabled> CodeMirror 6 integration with dynamic language loading</li>
+        <li><input type="checkbox" disabled> Tab bar component with overflow menu</li>
+        <li><input type="checkbox" disabled> Editor tab component (CM6 instance per tab)</li>
+        <li><input type="checkbox" disabled> Unsaved changes tracking, Mod+S save</li>
+        <li><input type="checkbox" disabled> Basic themes (VS Code Dark+, Light)</li>
+      </ul>
+    </div>
+
+    <div class="phase">
+      <h3>Phase 3: File System & GitHub Sync</h3>
+      <ul class="task-list">
+        <li><input type="checkbox" disabled> OPFS manager (CRUD, directory tree, manifest)</li>
+        <li><input type="checkbox" disabled> File explorer tree component (virtualized)</li>
+        <li><input type="checkbox" disabled> GitHub API client (repos, files, trees, commits)</li>
+        <li><input type="checkbox" disabled> Sync engine (pull on open, push on commit)</li>
+        <li><input type="checkbox" disabled> Project switcher dropdown</li>
+      </ul>
+    </div>
+
+    <div class="phase">
+      <h3>Phase 4: Project Creation</h3>
+      <ul class="task-list">
+        <li><input type="checkbox" disabled> Project creator modal with two flows</li>
+        <li><input type="checkbox" disabled> Template system (5 templates)</li>
+        <li><input type="checkbox" disabled> Local-first flow with publish to GitHub</li>
+      </ul>
+    </div>
+
+    <div class="phase">
+      <h3>Phase 5: Language Runtimes</h3>
+      <ul class="task-list">
+        <li><input type="checkbox" disabled> Rust compiler Web Worker (wasm-pack + webpack)</li>
+        <li><input type="checkbox" disabled> Rust compiler panel UI (code input, compile log, WASM output)</li>
+        <li><input type="checkbox" disabled> Pyodide Web Worker initialization</li>
+        <li><input type="checkbox" disabled> Python REPL panel (persistent session, output, plots)</li>
+      </ul>
+    </div>
+
+    <div class="phase">
+      <h3>Phase 6: Polish & iPad Optimization</h3>
+      <ul class="task-list">
+        <li><input type="checkbox" disabled> Touch optimizations (context menus, drag-scroll, keyboard handling)</li>
+        <li><input type="checkbox" disabled> Landscape/portrait layout adjustments</li>
+        <li><input type="checkbox" disabled> Performance: virtual scrolling, lazy language loads</li>
+        <li><input type="checkbox" disabled> Offline queue + background sync</li>
+        <li><input type="checkbox" disabled> Error boundaries, loading states, empty states</li>
+      </ul>
+    </div>
+
+    <div class="phase">
+      <h3>Phase 7: Testing & Release</h3>
+      <ul class="task-list">
+        <li><input type="checkbox" disabled> Test on iPad 7/8 (Safari, Chrome)</li>
+        <li><input type="checkbox" disabled> PWA audit (Lighthouse)</li>
+        <li><input type="checkbox" disabled> Accessibility audit (axe)</li>
+        <li><input type="checkbox" disabled> Documentation, README, demo GIFs</li>
+      </ul>
+    </div>
+  </section>
+
+  <section id="validation">
+    <h2>Validation Checklist</h2>
+    <ul class="task-list">
+      <li><input type="checkbox" disabled> PWA installs on iPad Safari (Add to Home Screen)</li>
+      <li><input type="checkbox" disabled> Works offline (edit existing files, queue commits)</li>
+      <li><input type="checkbox" disabled> OAuth login completes without backend</li>
+      <li><input type="checkbox" disabled> Create repo → edit → commit → push → visible on GitHub</li>
+      <li><input type="checkbox" disabled> Rust "Hello World" compiles to WASM and runs</li>
+      <li><input type="checkbox" disabled> Python <code>import numpy; print(np.array([1,2,3]))</code> works</li>
+      <li><input type="checkbox" disabled> 100KB+ file opens smoothly (virtual scrolling)</li>
+      <li><input type="checkbox" disabled> Portrait/landscape rotation preserves state</li>
+      <li><input type="checkbox" disabled> Memory &lt; 200MB with 10 tabs open</li>
+      <li><input type="checkbox" disabled> Lighthouse PWA score &gt; 90</li>
+    </ul>
+  </section>
+
+  <hr>
+  <p><small>Blueprint saved at <code>.kilo/plans/1796926335691-ipad-ide-pwa-blueprint.md</code></small></p>
+</body>
+</html>
