@@ -1,0 +1,5 @@
+:root { --bg:#1e1e1e; --fg:#d4d4d4; --accent:#007acc; --panel:#252526; --border:#3c3c3c; }
+*{box-sizing:border-box;margin:0;padding:0;}
+html,body{height:100%;background:var(--bg);color:var(--fg);font-family:system-ui,sans-serif;}
+button,.tab,.explorer-row{touch-action:manipulation;}
+.ide-shell{height:100dvh;display:grid;grid-template-rows:44px minmax(0,1fr) 28px;}
