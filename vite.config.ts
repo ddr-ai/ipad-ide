@@ -9,10 +9,15 @@ function disableHmrWebSocket(): Plugin {
     enforce: 'post',
     transform(code, id) {
       if (id.includes('vite/dist/client/client.mjs')) {
-        return code.replace(
-          'transport.connect(createHMRHandler(handleMessage));',
-          '/* HMR WebSocket disabled in AI Studio preview */'
-        );
+        return code
+          .replace(
+            'transport.connect(createHMRHandler(handleMessage));',
+            '/* HMR WebSocket disabled in AI Studio preview */'
+          )
+          .replace(
+            'throw new Error("send was called before connect");',
+            'return;'
+          );
       }
       return null;
     },
