@@ -11,6 +11,7 @@ interface WelcomeScreenProps {
   onImportRepo: () => void;
   onCreateRepo: () => void;
   onOpenScratchpad: () => void;
+  onOpenOAuthSetup: () => void;
 }
 
 export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
@@ -22,6 +23,7 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
   onImportRepo,
   onCreateRepo,
   onOpenScratchpad,
+  onOpenOAuthSetup,
 }) => {
   return (
     <main className="flex-1 min-w-0 min-h-0 flex flex-col items-center justify-center p-6 bg-slate-50 dark:bg-slate-950">
@@ -93,7 +95,7 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
           </p>
         )}
 
-        <div>
+        <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-2">
           <button
             type="button"
             onClick={onOpenScratchpad}
@@ -101,6 +103,15 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
           >
             Or open a local scratchpad
           </button>
+          {!connected && (
+            <button
+              type="button"
+              onClick={onOpenOAuthSetup}
+              className="text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 underline-offset-4 hover:underline transition-colors"
+            >
+              View OAuth callback URL
+            </button>
+          )}
         </div>
       </div>
     </main>

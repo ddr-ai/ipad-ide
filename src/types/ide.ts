@@ -1,4 +1,16 @@
-export type FileLanguage = 'html' | 'css' | 'javascript' | 'json' | 'markdown' | 'text';
+export type FileLanguage =
+  | 'html'
+  | 'css'
+  | 'javascript'
+  | 'json'
+  | 'markdown'
+  | 'rust'
+  | 'cpp'
+  | 'python'
+  | 'go'
+  | 'php'
+  | 'lua'
+  | 'text';
 
 export interface IdeFile {
   id: string;
@@ -75,5 +87,22 @@ export function inferLanguage(filename: string): FileLanguage {
   }
   if (lower.endsWith('.json')) return 'json';
   if (lower.endsWith('.md') || lower.endsWith('.markdown')) return 'markdown';
+  if (lower.endsWith('.rs')) return 'rust';
+  if (
+    lower.endsWith('.cpp') ||
+    lower.endsWith('.cc') ||
+    lower.endsWith('.cxx') ||
+    lower.endsWith('.c') ||
+    lower.endsWith('.h') ||
+    lower.endsWith('.hpp') ||
+    lower.endsWith('.hh') ||
+    lower.endsWith('.hxx')
+  ) {
+    return 'cpp';
+  }
+  if (lower.endsWith('.py') || lower.endsWith('.pyw') || lower.endsWith('.pyi')) return 'python';
+  if (lower.endsWith('.go')) return 'go';
+  if (lower.endsWith('.php') || lower.endsWith('.phtml')) return 'php';
+  if (lower.endsWith('.lua')) return 'lua';
   return 'text';
 }

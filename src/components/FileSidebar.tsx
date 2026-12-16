@@ -29,7 +29,17 @@ interface FileSidebarProps {
 }
 
 function FileIcon({ file }: { file: IdeFile }) {
-  if (file.language === 'html' || file.language === 'css' || file.language === 'javascript') {
+  if (
+    file.language === 'html' ||
+    file.language === 'css' ||
+    file.language === 'javascript' ||
+    file.language === 'rust' ||
+    file.language === 'cpp' ||
+    file.language === 'python' ||
+    file.language === 'go' ||
+    file.language === 'php' ||
+    file.language === 'lua'
+  ) {
     return <FileCode2 className="w-4 h-4 shrink-0 text-slate-400 dark:text-slate-500" />;
   }
   return <FileText className="w-4 h-4 shrink-0 text-slate-400 dark:text-slate-500" />;

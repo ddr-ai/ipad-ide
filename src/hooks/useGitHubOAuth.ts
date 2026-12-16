@@ -11,6 +11,7 @@ export function useGitHubOAuth(onPostConnectIntent?: (intent: AuthIntent) => voi
   const [connecting, setConnecting] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [prefetchedAuthUrl, setPrefetchedAuthUrl] = useState<string | null>(null);
+  const [redirectUri, setRedirectUri] = useState<string | null>(null);
 
   const popupRef = useRef<Window | null>(null);
   const pollTimerRef = useRef<number | null>(null);
@@ -30,11 +31,15 @@ export function useGitHubOAuth(onPostConnectIntent?: (intent: AuthIntent) => voi
       const data = (await res.json()) as {
         connected: boolean;
         configured?: boolean;
+        redirectUri?: string;
         user?: GitHubUser;
       };
       const isConn = Boolean(data.connected);
       setConnected(isConn);
       setAuthConfiguredState(data.configured !== false);
+      if (data.redirectUri) {
+        setRedirectUri(data.redirectUri);
+      }
       setUser(data.user ?? null);
       return isConn;
     } catch {
@@ -54,7 +59,10 @@ export function useGitHubOAuth(onPostConnectIntent?: (intent: AuthIntent) => voi
     try {
       const response = await fetch('/api/auth/url', { credentials: 'include' });
       if (!response.ok) return;
-      const data = (await response.json()) as { url?: string };
+      const data = (await response.json()) as { url?: string; redirectUri?: string };
+      if (data.redirectUri) {
+        setRedirectUri(data.redirectUri);
+      }
       if (data.url) {
         setPrefetchedAuthUrl(data.url);
       }
@@ -150,7 +158,14 @@ export function useGitHubOAuth(onPostConnectIntent?: (intent: AuthIntent) => voi
 
     try {
       const response = await fetch('/api/auth/url', { credentials: 'include' });
-      const data = (await response.json()) as { url?: string; error?: string };
+      const data = (await response.json()) as {
+        url?: string;
+        redirectUri?: string;
+        error?: string;
+      };
+      if (data.redirectUri) {
+        setRedirectUri(data.redirectUri);
+      }
       if (!response.ok || !data.url) {
         throw new Error(data.error || 'Failed to start GitHub OAuth');
       }
@@ -180,6 +195,7 @@ export function useGitHubOAuth(onPostConnectIntent?: (intent: AuthIntent) => voi
   return {
     connected,
     configured,
+    redirectUri,
     user,
     connecting,
     authError,

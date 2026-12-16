@@ -7,6 +7,8 @@ import {
   Loader2,
   ArrowRight,
   GitBranch,
+  Copy,
+  Check,
 } from 'lucide-react';
 import { GitHubRepoSummary } from '../types/ide';
 
@@ -14,6 +16,8 @@ export type GitHubModalMode = 'none' | 'create' | 'import' | 'setup';
 
 interface GitHubModalsProps {
   mode: GitHubModalMode;
+  configured?: boolean;
+  redirectUri?: string | null;
   onClose: () => void;
   onCreateRepo: (params: {
     name: string;
@@ -27,6 +31,8 @@ interface GitHubModalsProps {
 
 export const GitHubModals: React.FC<GitHubModalsProps> = ({
   mode,
+  configured = true,
+  redirectUri,
   onClose,
   onCreateRepo,
   onImportRepo,
@@ -46,9 +52,11 @@ export const GitHubModals: React.FC<GitHubModalsProps> = ({
   const [repoSearch, setRepoSearch] = useState('');
   const [manualRepoInput, setManualRepoInput] = useState('');
   const [importingRepoFullName, setImportingRepoFullName] = useState<string | null>(null);
+  const [copiedCallback, setCopiedCallback] = useState(false);
 
   useEffect(() => {
     setActionError(null);
+    setCopiedCallback(false);
     if (mode === 'import') {
       setLoadingRepos(true);
       fetch('/api/github/repos', { credentials: 'include' })
@@ -132,7 +140,18 @@ export const GitHubModals: React.FC<GitHubModalsProps> = ({
   });
 
   const callbackUrl =
-    typeof window !== 'undefined' ? `${window.location.origin}/auth/callback` : '/auth/callback';
+    redirectUri ||
+    (typeof window !== 'undefined' ? `${window.location.origin}/auth/callback` : '/auth/callback');
+
+  const handleCopyCallback = async () => {
+    try {
+      await navigator.clipboard.writeText(callbackUrl);
+      setCopiedCallback(true);
+      window.setTimeout(() => setCopiedCallback(false), 2000);
+    } catch {
+      // Ignore clipboard failure
+    }
+  };
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-950/50 flex items-center justify-center p-4">
@@ -382,10 +401,10 @@ export const GitHubModals: React.FC<GitHubModalsProps> = ({
       )}
 
       {mode === 'setup' && (
-        <div className="w-full max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-xl space-y-4">
+        <div className="w-full max-w-lg rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-xl space-y-4">
           <div className="flex items-center justify-between">
             <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-              GitHub OAuth Setup Required
+              {configured ? 'GitHub OAuth Callback URL' : 'GitHub OAuth Setup Required'}
             </h2>
             <button
               type="button"
@@ -398,13 +417,34 @@ export const GitHubModals: React.FC<GitHubModalsProps> = ({
           </div>
 
           <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-300">
-            Add your GitHub OAuth App credentials in AI Studio under Settings &gt; Secrets to authorize repository read and write permissions.
+            {configured
+              ? 'Ensure your GitHub OAuth App Authorization callback URL matches this exact URL (no trailing slash). Standard GitHub OAuth Apps allow only one callback URL at a time; use a GitHub App if you need both Development and Shared URLs registered simultaneously.'
+              : 'Register a GitHub OAuth App (or GitHub App) with this exact callback URL, then add GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET in Settings > Secrets.'}
           </p>
 
-          <div className="space-y-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3 text-xs">
+          <div className="space-y-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3 text-xs">
             <div>
-              <div className="text-slate-500 dark:text-slate-400 mb-0.5">Callback URL</div>
-              <code className="font-mono text-slate-900 dark:text-slate-100 break-all">
+              <div className="flex items-center justify-between mb-1">
+                <span className="text-slate-500 dark:text-slate-400">Active Callback URL</span>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyCallback()}
+                  className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400 hover:underline font-medium"
+                >
+                  {copiedCallback ? (
+                    <>
+                      <Check className="w-3 h-3" />
+                      <span>Copied</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3 h-3" />
+                      <span>Copy</span>
+                    </>
+                  )}
+                </button>
+              </div>
+              <code className="block font-mono text-slate-900 dark:text-slate-100 break-all">
                 {callbackUrl}
               </code>
             </div>

@@ -69,6 +69,12 @@ export function App() {
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saveSuccessNotice, setSaveSuccessNotice] = useState<string | null>(null);
+  const [jumpTarget, setJumpTarget] = useState<{
+    fileId: string;
+    line: number;
+    col: number;
+    nonce: number;
+  } | null>(null);
 
   const handlePostConnectIntent = useCallback((intent: AuthIntent) => {
     if (intent === 'create') {
@@ -80,6 +86,8 @@ export function App() {
 
   const {
     connected,
+    configured,
+    redirectUri,
     user,
     connecting,
     authError,
@@ -777,6 +785,7 @@ export function App() {
               setConsoleEntries([]);
               setRunNonce((n) => n + 1);
             }}
+            onOpenOAuthSetup={() => setGithubModalMode('setup')}
           />
         ) : (
           <main className="flex-1 min-w-0 min-h-0 flex flex-col lg:flex-row overflow-hidden">
@@ -784,10 +793,19 @@ export function App() {
               <CodeEditor
                 file={activeFile}
                 openFiles={openFiles}
+                projectFiles={activeProject.files}
                 activeFileId={activeProject.activeFileId}
+                theme={theme}
+                jumpTarget={jumpTarget}
                 onSelectTab={handleSelectFile}
                 onCloseTab={handleCloseTab}
                 onChangeContent={handleChangeContent}
+                onNavigateToFile={(filePath, line, col) => {
+                  const target = activeProject.files.find((f) => f.name === filePath);
+                  if (!target) return;
+                  handleSelectFile(target.id);
+                  setJumpTarget({ fileId: target.id, line, col, nonce: Date.now() });
+                }}
               />
             )}
 
@@ -807,6 +825,8 @@ export function App() {
       {/* GitHub Create / Import / Setup Modals */}
       <GitHubModals
         mode={githubModalMode}
+        configured={configured}
+        redirectUri={redirectUri}
         onClose={() => setGithubModalMode('none')}
         onCreateRepo={handleCreateRepo}
         onImportRepo={handleImportRepo}

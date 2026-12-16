@@ -1,7 +1,9 @@
 import crypto from 'node:crypto';
+import http from 'node:http';
 import path from 'node:path';
 import express, { type Request, type Response } from 'express';
 import cookieParser from 'cookie-parser';
+import { WebSocketServer } from 'ws';
 import {
   SESSION_COOKIE_NAME,
   STATE_COOKIE_NAME,
@@ -14,6 +16,13 @@ import {
   renderOAuthCallbackHtml,
   saveSessionToken,
 } from './server/oauthHelpers.ts';
+import {
+  disposeLspSession,
+  getOrCreateLspSession,
+  handleLspMessage,
+  type JsonRpcNotification,
+  type JsonRpcRequest,
+} from './server/lspEngine.ts';
 
 const GITHUB_AUTHORIZE_URL = 'https://github.com/login/oauth/authorize';
 const GITHUB_TOKEN_URL = 'https://github.com/login/oauth/access_token';
@@ -90,14 +99,15 @@ app.get('/api/auth/url', (_req, res) => {
     maxAge: 10 * 60 * 1000,
   });
 
+  const redirectUri = getRedirectUri('/auth/callback');
   const params = new URLSearchParams({
     client_id: clientId,
-    redirect_uri: getRedirectUri('/auth/callback'),
+    redirect_uri: redirectUri,
     response_type: 'code',
     scope: GITHUB_SCOPE,
     state,
   });
-  res.json({ url: `${GITHUB_AUTHORIZE_URL}?${params.toString()}` });
+  res.json({ url: `${GITHUB_AUTHORIZE_URL}?${params.toString()}`, redirectUri });
 });
 
 // 2. Callback handler (both with and without trailing slash)
@@ -164,11 +174,12 @@ app.get('/api/auth/status', async (req, res) => {
   const configured = Boolean(
     process.env['GITHUB_CLIENT_ID'] && process.env['GITHUB_CLIENT_SECRET']
   );
+  const redirectUri = getRedirectUri('/auth/callback');
   const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
   const token = getSessionToken(sid);
 
   if (!token) {
-    res.json({ connected: false, configured });
+    res.json({ connected: false, configured, redirectUri });
     return;
   }
 
@@ -177,7 +188,7 @@ app.get('/api/auth/status', async (req, res) => {
     if (!userRes.ok) {
       deleteSessionToken(sid);
       res.clearCookie(SESSION_COOKIE_NAME, BASE_COOKIE_OPTIONS);
-      res.json({ connected: false, configured });
+      res.json({ connected: false, configured, redirectUri });
       return;
     }
     const user = (await userRes.json()) as {
@@ -188,6 +199,7 @@ app.get('/api/auth/status', async (req, res) => {
     res.json({
       connected: true,
       configured,
+      redirectUri,
       user: {
         login: user.login,
         name: user.name,
@@ -195,7 +207,7 @@ app.get('/api/auth/status', async (req, res) => {
       },
     });
   } catch {
-    res.json({ connected: true, configured });
+    res.json({ connected: true, configured, redirectUri });
   }
 });
 
@@ -687,6 +699,49 @@ app.post('/api/github/repos/:owner/:repo/commit', async (req, res) => {
   }
 });
 
+// 10. Language Server Protocol (HTTP JSON-RPC 2.0 fallback & diagnostics)
+app.post('/api/lsp', async (req, res) => {
+  if (req.headers.origin && !isAllowedRequestOrigin(req.headers.origin)) {
+    res.status(403).json({ error: 'Forbidden origin' });
+    return;
+  }
+  const sessionHeader = req.headers['x-lsp-session'];
+  const sessionKey =
+    typeof sessionHeader === 'string' && /^[a-zA-Z0-9_-]{4,64}$/.test(sessionHeader)
+      ? sessionHeader
+      : 'default-http-lsp';
+
+  const body = req.body as JsonRpcRequest | JsonRpcRequest[] | undefined;
+  if (!body || typeof body !== 'object') {
+    res.status(400).json({
+      jsonrpc: '2.0',
+      id: null,
+      error: { code: -32600, message: 'Invalid JSON-RPC request' },
+    });
+    return;
+  }
+
+  const engine = getOrCreateLspSession(sessionKey);
+  const notifications: JsonRpcNotification[] = [];
+
+  if (Array.isArray(body)) {
+    const rawResponses = await Promise.all(
+      body.map((item) =>
+        handleLspMessage(engine, item, (note) => notifications.push(note))
+      )
+    );
+    const responses = rawResponses.filter((r) => r !== null);
+    res.json({ responses, notifications });
+    return;
+  }
+
+  const response = await handleLspMessage(engine, body, (note) => notifications.push(note));
+  res.json({
+    ...(response || { jsonrpc: '2.0', id: body.id ?? null, result: null }),
+    notifications,
+  });
+});
+
 async function startServer() {
   const port = Number(process.env['PORT'] || 3000);
   if (process.env['NODE_ENV'] !== 'production') {
@@ -704,7 +759,58 @@ async function startServer() {
     });
   }
 
-  app.listen(port, '0.0.0.0', () => {
+  const server = http.createServer(app);
+  const wss = new WebSocketServer({ noServer: true });
+
+  wss.on('connection', (ws) => {
+    const sessionKey = `ws-${crypto.randomUUID()}`;
+    const engine = getOrCreateLspSession(sessionKey);
+
+    ws.on('message', async (raw) => {
+      try {
+        const parsed = JSON.parse(raw.toString()) as JsonRpcRequest;
+        const response = await handleLspMessage(engine, parsed, (note) => {
+          if (ws.readyState === ws.OPEN) {
+            ws.send(JSON.stringify(note));
+          }
+        });
+        if (response && ws.readyState === ws.OPEN) {
+          ws.send(JSON.stringify(response));
+        }
+      } catch {
+        if (ws.readyState === ws.OPEN) {
+          ws.send(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: null,
+              error: { code: -32700, message: 'Parse error' },
+            })
+          );
+        }
+      }
+    });
+
+    ws.on('close', () => {
+      disposeLspSession(sessionKey);
+    });
+  });
+
+  server.on('upgrade', (req, socket, head) => {
+    const reqPath = (req.url || '').split('?')[0];
+    if (reqPath !== '/api/lsp') {
+      socket.destroy();
+      return;
+    }
+    if (req.headers.origin && !isAllowedRequestOrigin(req.headers.origin)) {
+      socket.destroy();
+      return;
+    }
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      wss.emit('connection', ws, req);
+    });
+  });
+
+  server.listen(port, '0.0.0.0', () => {
     console.log(`iPad IDE server listening on http://0.0.0.0:${port}`);
   });
 }
