@@ -7,14 +7,15 @@ import {
   Columns2,
   Code2,
   Eye,
-  GitCommitHorizontal,
+  Save,
+  Github,
   LogOut,
   X,
   Loader2,
+  Check,
 } from 'lucide-react';
 import {
   ConsoleEntry,
-  GitHubUser,
   IdeFile,
   IdeProject,
   ThemeMode,
@@ -25,7 +26,9 @@ import { createLocalScratchpadProject, createStarterWebTemplateFiles } from './d
 import { FileSidebar } from './components/FileSidebar';
 import { CodeEditor } from './components/CodeEditor';
 import { PreviewConsole } from './components/PreviewConsole';
-import { GitHubLauncher } from './components/GitHubLauncher';
+import { WelcomeScreen } from './components/WelcomeScreen';
+import { GitHubModalMode, GitHubModals } from './components/GitHubModals';
+import { AuthIntent, useGitHubOAuth } from './hooks/useGitHubOAuth';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
 
@@ -50,7 +53,7 @@ export function App() {
   const [activeProject, setActiveProject] = useState<IdeProject | null>(null);
   const [theme, setTheme] = useState<ThemeMode>(loadInitialTheme);
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(() =>
-    typeof window !== 'undefined' ? window.innerWidth >= 900 : true
+    typeof window !== 'undefined' ? window.innerWidth >= 768 : true
   );
   const [viewMode, setViewMode] = useState<ViewMode>(() =>
     typeof window !== 'undefined' && window.innerWidth < 768 ? 'editor' : 'split'
@@ -58,37 +61,46 @@ export function App() {
   const [runNonce, setRunNonce] = useState(1);
   const [consoleEntries, setConsoleEntries] = useState<ConsoleEntry[]>([]);
 
-  // GitHub auth state
-  const [authConnected, setAuthConnected] = useState(false);
-  const [authConfigured, setAuthConfigured] = useState(true);
-  const [githubUser, setGithubUser] = useState<GitHubUser | null>(null);
+  const [githubModalMode, setGithubModalMode] = useState<GitHubModalMode>('none');
 
-  // Commit & Push modal state
-  const [commitModalOpen, setCommitModalOpen] = useState(false);
+  // Save (Commit & Push) modal state
+  const [saveModalOpen, setSaveModalOpen] = useState(false);
   const [commitMessage, setCommitMessage] = useState('Update from iPad IDE');
-  const [pushing, setPushing] = useState(false);
-  const [pushError, setPushError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [saveSuccessNotice, setSaveSuccessNotice] = useState<string | null>(null);
 
-  const refreshAuthStatus = useCallback(async () => {
-    try {
-      const res = await fetch('/api/auth/status', { credentials: 'include' });
-      if (!res.ok) return;
-      const data = (await res.json()) as {
-        connected: boolean;
-        configured?: boolean;
-        user?: GitHubUser;
-      };
-      setAuthConnected(Boolean(data.connected));
-      setAuthConfigured(data.configured !== false);
-      setGithubUser(data.user ?? null);
-    } catch {
-      // Keep current state on transient fetch error
+  const handlePostConnectIntent = useCallback((intent: AuthIntent) => {
+    if (intent === 'create') {
+      setGithubModalMode('create');
+    } else if (intent === 'import') {
+      setGithubModalMode('import');
     }
   }, []);
 
-  useEffect(() => {
-    void refreshAuthStatus();
-  }, [refreshAuthStatus]);
+  const {
+    connected,
+    user,
+    connecting,
+    authError,
+    connectGitHub,
+    disconnectGitHub,
+  } = useGitHubOAuth(handlePostConnectIntent);
+
+  const requestGitHubAction = async (intent: AuthIntent) => {
+    if (!connected) {
+      const outcome = await connectGitHub(intent);
+      if (outcome === 'needs_setup') {
+        setGithubModalMode('setup');
+      }
+      return;
+    }
+    if (intent === 'create') {
+      setGithubModalMode('create');
+    } else if (intent === 'import') {
+      setGithubModalMode('import');
+    }
+  };
 
   // Sync theme class on <html> and browser theme-color meta tag
   useEffect(() => {
@@ -134,19 +146,6 @@ export function App() {
     }
   }, [viewMode]);
 
-  // Global Cmd/Ctrl+Enter or Cmd/Ctrl+S to run preview when workspace is open
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (!activeProject) return;
-      if ((e.metaKey || e.ctrlKey) && (e.key === 'Enter' || e.key.toLowerCase() === 's')) {
-        e.preventDefault();
-        handleRun();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeProject, handleRun]);
-
   const activeFile = useMemo(() => {
     if (!activeProject) return undefined;
     return (
@@ -181,6 +180,27 @@ export function App() {
       total: upserts.length + deletes.length,
     };
   }, [activeProject]);
+
+  // Global Cmd/Ctrl+Enter to run preview, Cmd/Ctrl+S to open Save & Push (or Run in scratchpad)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!activeProject) return;
+      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+        e.preventDefault();
+        handleRun();
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        if (activeProject.github && pendingChanges.total > 0) {
+          setSaveError(null);
+          setSaveModalOpen(true);
+        } else {
+          handleRun();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeProject, handleRun, pendingChanges.total]);
 
   const fetchFileContent = useCallback(
     async (owner: string, repo: string, branch: string, filePath: string): Promise<string> => {
@@ -238,7 +258,7 @@ export function App() {
     };
   }, [activeProject?.github, activeFile, fetchFileContent]);
 
-  const handleOpenRepo = async (owner: string, repo: string, branch?: string) => {
+  const handleImportRepo = async (owner: string, repo: string, branch?: string) => {
     const query = branch ? `?branch=${encodeURIComponent(branch)}` : '';
     const treeRes = await fetch(
       `/api/github/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/tree${query}`,
@@ -257,13 +277,12 @@ export function App() {
     };
 
     if (!treeRes.ok) {
-      throw new Error(treeData.error || 'Failed to open repository');
+      throw new Error(treeData.error || 'Failed to import repository');
     }
 
     const now = Date.now();
     const entries = treeData.entries || [];
 
-    // Prioritize key web/readme files to preload immediately for instant editing & preview
     const priorityNames = new Set([
       'index.html',
       'styles.css',
@@ -290,7 +309,6 @@ export function App() {
       updatedAt: now,
     }));
 
-    // Eagerly fetch up to 6 key files so preview and initial tab load seamlessly
     const preloadTargets = files.slice(0, 6);
     await Promise.all(
       preloadTargets.map(async (target) => {
@@ -378,21 +396,13 @@ export function App() {
       throw new Error(data.error || 'Failed to create repository');
     }
 
-    await handleOpenRepo(data.repo.owner, data.repo.name, data.repo.defaultBranch);
+    await handleImportRepo(data.repo.owner, data.repo.name, data.repo.defaultBranch);
   };
 
-  const handleLogout = async () => {
-    try {
-      await fetch('/api/auth/logout', {
-        method: 'POST',
-        credentials: 'include',
-      });
-    } finally {
-      setAuthConnected(false);
-      setGithubUser(null);
-      if (activeProject?.github) {
-        setActiveProject(null);
-      }
+  const handleDisconnect = async () => {
+    await disconnectGitHub();
+    if (activeProject?.github) {
+      setActiveProject(null);
     }
   };
 
@@ -533,12 +543,12 @@ export function App() {
     URL.revokeObjectURL(url);
   };
 
-  const handlePushCommit = async (e: React.FormEvent) => {
+  const handleSaveAndPush = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeProject?.github || pendingChanges.total === 0) return;
 
-    setPushing(true);
-    setPushError(null);
+    setSaving(true);
+    setSaveError(null);
     try {
       const { owner, repo, branch } = activeProject.github;
       const res = await fetch(
@@ -558,7 +568,7 @@ export function App() {
 
       const data = (await res.json()) as { ok?: boolean; error?: string };
       if (!res.ok) {
-        throw new Error(data.error || 'Failed to push commit');
+        throw new Error(data.error || 'Failed to commit and push changes');
       }
 
       setActiveProject((prev) => {
@@ -573,81 +583,27 @@ export function App() {
           })),
         };
       });
-      setCommitModalOpen(false);
+      setSaveModalOpen(false);
+      setSaveSuccessNotice(`Committed and pushed to ${owner}/${repo} (${branch})`);
+      window.setTimeout(() => setSaveSuccessNotice(null), 4000);
     } catch (err) {
-      setPushError(err instanceof Error ? err.message : 'Push failed');
+      setSaveError(err instanceof Error ? err.message : 'Save failed');
     } finally {
-      setPushing(false);
+      setSaving(false);
     }
   };
 
-  // Empty-space landing view when no repository is open
-  if (!activeProject) {
-    return (
-      <div className="h-dvh w-screen flex flex-col overflow-hidden bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
-        <header className="h-13 shrink-0 px-4 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-4">
-          <span className="text-sm font-semibold tracking-tight whitespace-nowrap shrink-0">
-            iPad IDE
-          </span>
-
-          <div className="flex items-center gap-2 shrink-0">
-            {authConnected && githubUser && (
-              <div className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
-                <span className="font-medium">@{githubUser.login}</span>
-                <button
-                  type="button"
-                  onClick={() => void handleLogout()}
-                  className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1.5"
-                  title="Disconnect GitHub"
-                >
-                  <LogOut className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">Disconnect</span>
-                </button>
-              </div>
-            )}
-
-            <PWAInstallButton />
-
-            <button
-              type="button"
-              onClick={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
-              className="min-h-[38px] min-w-[38px] inline-flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
-              aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
-            >
-              {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-            </button>
-          </div>
-        </header>
-
-        <GitHubLauncher
-          connected={authConnected}
-          configured={authConfigured}
-          user={githubUser}
-          onAuthChanged={refreshAuthStatus}
-          onOpenRepo={handleOpenRepo}
-          onCreateRepo={handleCreateRepo}
-          onOpenScratchpad={() => {
-            setActiveProject(createLocalScratchpadProject());
-            setConsoleEntries([]);
-            setRunNonce((n) => n + 1);
-          }}
-        />
-        <OfflineIndicator />
-      </div>
-    );
-  }
-
   return (
     <div className="h-dvh w-screen flex flex-col overflow-hidden bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
-      {/* Active Workspace Top Bar */}
-      <header className="h-13 shrink-0 px-3 sm:px-4 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-4">
+      {/* Top IDE Bar */}
+      <header className="h-13 shrink-0 px-3 sm:px-4 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-3">
         <div className="flex items-center gap-2.5 min-w-0">
           <button
             type="button"
             onClick={() => setSidebarOpen((prev) => !prev)}
             className="min-h-[38px] min-w-[38px] inline-flex items-center justify-center rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
-            aria-label="Toggle sidebar"
-            title="Toggle sidebar"
+            aria-label="Toggle project tree"
+            title="Toggle project tree"
           >
             <PanelLeft className="w-4 h-4" />
           </button>
@@ -660,74 +616,107 @@ export function App() {
             >
               iPad IDE
             </button>
-            <span className="text-slate-300 dark:text-slate-700" aria-hidden="true">
-              /
-            </span>
-            <span className="text-slate-600 dark:text-slate-300 truncate font-medium">
-              {activeProject.github ? activeProject.github.fullName : activeProject.name}
-            </span>
+            {activeProject && (
+              <>
+                <span className="text-slate-300 dark:text-slate-700" aria-hidden="true">
+                  /
+                </span>
+                <span className="text-slate-600 dark:text-slate-300 truncate font-medium">
+                  {activeProject.github ? activeProject.github.fullName : activeProject.name}
+                </span>
+              </>
+            )}
           </div>
         </div>
 
-        {/* View Mode Switcher */}
-        <div className="flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-slate-800 shrink-0">
-          <button
-            type="button"
-            onClick={() => setViewMode('editor')}
-            className={`min-h-[32px] px-2.5 sm:px-3 rounded-md text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
-              viewMode === 'editor'
-                ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 shadow-xs'
-                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-            }`}
-          >
-            <Code2 className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">Editor</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setViewMode('split')}
-            className={`min-h-[32px] px-2.5 sm:px-3 rounded-md text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
-              viewMode === 'split'
-                ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 shadow-xs'
-                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-            }`}
-          >
-            <Columns2 className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">Split</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setViewMode('preview')}
-            className={`min-h-[32px] px-2.5 sm:px-3 rounded-md text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
-              viewMode === 'preview'
-                ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 shadow-xs'
-                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-            }`}
-          >
-            <Eye className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">Preview</span>
-          </button>
-        </div>
+        {/* Center View Switcher (shown when a project is open) */}
+        {activeProject && (
+          <div className="flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-slate-800 shrink-0">
+            <button
+              type="button"
+              onClick={() => setViewMode('editor')}
+              className={`min-h-[32px] px-2.5 sm:px-3 rounded-md text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                viewMode === 'editor'
+                  ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+              }`}
+            >
+              <Code2 className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Editor</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('split')}
+              className={`min-h-[32px] px-2.5 sm:px-3 rounded-md text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                viewMode === 'split'
+                  ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+              }`}
+            >
+              <Columns2 className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Split</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('preview')}
+              className={`min-h-[32px] px-2.5 sm:px-3 rounded-md text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                viewMode === 'preview'
+                  ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+              }`}
+            >
+              <Eye className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Preview</span>
+            </button>
+          </div>
+        )}
 
-        {/* Commit/Push, Theme & Run Actions */}
+        {/* Right Actions: Connect GitHub, Save (Commit & Push), Install PWA, Theme, Run */}
         <div className="flex items-center gap-2 shrink-0">
-          {activeProject.github && (
+          {!connected ? (
+            <button
+              type="button"
+              disabled={connecting}
+              onClick={() => void requestGitHubAction(null)}
+              className="min-h-[38px] px-3 rounded-lg bg-slate-900 hover:bg-slate-800 dark:bg-white dark:hover:bg-slate-200 disabled:opacity-60 text-white dark:text-slate-900 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+            >
+              {connecting ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Github className="w-3.5 h-3.5" />
+              )}
+              <span>{connecting ? 'Connecting...' : 'Connect GitHub'}</span>
+            </button>
+          ) : (
+            <div className="hidden md:flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
+              {user && <span className="font-medium">@{user.login}</span>}
+              <button
+                type="button"
+                onClick={() => void handleDisconnect()}
+                className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 whitespace-nowrap"
+                title="Disconnect GitHub"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                <span>Disconnect</span>
+              </button>
+            </div>
+          )}
+
+          {activeProject?.github && (
             <button
               type="button"
               disabled={pendingChanges.total === 0}
               onClick={() => {
-                setPushError(null);
-                setCommitModalOpen(true);
+                setSaveError(null);
+                setSaveModalOpen(true);
               }}
-              className="min-h-[38px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 disabled:opacity-45 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
-              title="Commit and push changes to GitHub"
+              className="min-h-[38px] px-3.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-200 dark:disabled:bg-slate-800 disabled:text-slate-400 dark:disabled:text-slate-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+              title="Commit and push all changes to GitHub"
             >
-              <GitCommitHorizontal className="w-3.5 h-3.5" />
-              <span>Push</span>
+              <Save className="w-3.5 h-3.5" />
+              <span>Save</span>
               {pendingChanges.total > 0 && (
-                <span className="font-mono tabular-nums text-amber-600 dark:text-amber-400">
-                  {pendingChanges.total}
-                </span>
+                <span className="font-mono tabular-nums">{pendingChanges.total}</span>
               )}
             </button>
           )}
@@ -743,23 +732,27 @@ export function App() {
             {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
           </button>
 
-          <button
-            type="button"
-            onClick={handleRun}
-            className="min-h-[38px] px-3.5 sm:px-4 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
-          >
-            <Play className="w-3.5 h-3.5 fill-current" />
-            <span>Run</span>
-          </button>
+          {activeProject && (
+            <button
+              type="button"
+              onClick={handleRun}
+              className="min-h-[38px] px-3.5 sm:px-4 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+            >
+              <Play className="w-3.5 h-3.5 fill-current" />
+              <span>Run</span>
+            </button>
+          )}
         </div>
       </header>
 
-      {/* Main IDE Workspace */}
+      {/* Main IDE Layout: Project Tree Sidebar + Welcome Screen OR Active Editor/Preview */}
       <div className="flex-1 min-h-0 flex relative overflow-hidden">
         {sidebarOpen && (
           <div className="absolute md:static inset-y-0 left-0 z-20 h-full shadow-lg md:shadow-none">
             <FileSidebar
               project={activeProject}
+              onRequestImportRepo={() => void requestGitHubAction('import')}
+              onRequestCreateRepo={() => void requestGitHubAction('create')}
               onSelectFile={handleSelectFile}
               onCreateFile={handleCreateFile}
               onRenameFile={handleRenameFile}
@@ -770,41 +763,71 @@ export function App() {
           </div>
         )}
 
-        <main className="flex-1 min-w-0 min-h-0 flex flex-col lg:flex-row overflow-hidden">
-          {viewMode !== 'preview' && (
-            <CodeEditor
-              file={activeFile}
-              openFiles={openFiles}
-              activeFileId={activeProject.activeFileId}
-              onSelectTab={handleSelectFile}
-              onCloseTab={handleCloseTab}
-              onChangeContent={handleChangeContent}
-            />
-          )}
+        {!activeProject ? (
+          <WelcomeScreen
+            connected={connected}
+            connecting={connecting}
+            user={user}
+            authError={authError}
+            onConnectGitHub={() => void requestGitHubAction(null)}
+            onImportRepo={() => void requestGitHubAction('import')}
+            onCreateRepo={() => void requestGitHubAction('create')}
+            onOpenScratchpad={() => {
+              setActiveProject(createLocalScratchpadProject());
+              setConsoleEntries([]);
+              setRunNonce((n) => n + 1);
+            }}
+          />
+        ) : (
+          <main className="flex-1 min-w-0 min-h-0 flex flex-col lg:flex-row overflow-hidden">
+            {viewMode !== 'preview' && (
+              <CodeEditor
+                file={activeFile}
+                openFiles={openFiles}
+                activeFileId={activeProject.activeFileId}
+                onSelectTab={handleSelectFile}
+                onCloseTab={handleCloseTab}
+                onChangeContent={handleChangeContent}
+              />
+            )}
 
-          {viewMode !== 'editor' && (
-            <PreviewConsole
-              files={activeProject.files}
-              runNonce={runNonce}
-              onRun={handleRun}
-              consoleEntries={consoleEntries}
-              onClearConsole={() => setConsoleEntries([])}
-            />
-          )}
-        </main>
+            {viewMode !== 'editor' && (
+              <PreviewConsole
+                files={activeProject.files}
+                runNonce={runNonce}
+                onRun={handleRun}
+                consoleEntries={consoleEntries}
+                onClearConsole={() => setConsoleEntries([])}
+              />
+            )}
+          </main>
+        )}
       </div>
 
-      {/* Commit & Push Modal */}
-      {commitModalOpen && activeProject.github && (
-        <div className="fixed inset-0 z-40 bg-slate-950/50 flex items-center justify-center p-4">
+      {/* GitHub Create / Import / Setup Modals */}
+      <GitHubModals
+        mode={githubModalMode}
+        onClose={() => setGithubModalMode('none')}
+        onCreateRepo={handleCreateRepo}
+        onImportRepo={handleImportRepo}
+        onOpenScratchpad={() => {
+          setActiveProject(createLocalScratchpadProject());
+          setConsoleEntries([]);
+          setRunNonce((n) => n + 1);
+        }}
+      />
+
+      {/* Save (Commit & Push) Confirmation Modal */}
+      {saveModalOpen && activeProject?.github && (
+        <div className="fixed inset-0 z-50 bg-slate-950/50 flex items-center justify-center p-4">
           <div className="w-full max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-xl">
             <div className="flex items-center justify-between mb-4">
               <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                Commit &amp; Push to {activeProject.github.branch}
+                Save &amp; Push to {activeProject.github.branch}
               </h2>
               <button
                 type="button"
-                onClick={() => setCommitModalOpen(false)}
+                onClick={() => setSaveModalOpen(false)}
                 className="p-1.5 rounded-md text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
                 aria-label="Close"
               >
@@ -812,7 +835,7 @@ export function App() {
               </button>
             </div>
 
-            <form onSubmit={handlePushCommit} className="space-y-4">
+            <form onSubmit={handleSaveAndPush} className="space-y-4">
               <div>
                 <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
                   Commit Message
@@ -828,7 +851,10 @@ export function App() {
 
               <div className="max-h-36 overflow-y-auto ide-scroll rounded-lg border border-slate-200 dark:border-slate-800 p-2.5 space-y-1 text-xs font-mono">
                 {pendingChanges.upserts.map((f) => (
-                  <div key={f.id} className="flex items-center justify-between gap-2 text-slate-700 dark:text-slate-300">
+                  <div
+                    key={f.id}
+                    className="flex items-center justify-between gap-2 text-slate-700 dark:text-slate-300"
+                  >
                     <span className="truncate">{f.name}</span>
                     <span className="text-amber-600 dark:text-amber-400 shrink-0">
                       {f.isNew ? 'ADDED' : 'MODIFIED'}
@@ -836,40 +862,55 @@ export function App() {
                   </div>
                 ))}
                 {pendingChanges.deletes.map((delPath) => (
-                  <div key={delPath} className="flex items-center justify-between gap-2 text-slate-700 dark:text-slate-300">
+                  <div
+                    key={delPath}
+                    className="flex items-center justify-between gap-2 text-slate-700 dark:text-slate-300"
+                  >
                     <span className="truncate">{delPath}</span>
                     <span className="text-red-600 dark:text-red-400 shrink-0">DELETED</span>
                   </div>
                 ))}
               </div>
 
-              {pushError && (
+              {saveError && (
                 <p role="alert" className="text-xs text-red-600 dark:text-red-400">
-                  {pushError}
+                  {saveError}
                 </p>
               )}
 
               <div className="flex items-center justify-end gap-2">
                 <button
                   type="button"
-                  onClick={() => setCommitModalOpen(false)}
+                  onClick={() => setSaveModalOpen(false)}
                   className="min-h-[40px] px-4 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  disabled={pushing}
-                  className="min-h-[40px] px-4 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                  disabled={saving}
+                  className="min-h-[40px] px-4 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5"
                 >
-                  {pushing && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                  <span>Push Commit</span>
+                  {saving && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>Commit &amp; Push</span>
                 </button>
               </div>
             </form>
           </div>
         </div>
       )}
+
+      {/* Save Confirmation Toast */}
+      {saveSuccessNotice && (
+        <div
+          role="status"
+          className="fixed bottom-4 right-4 z-50 flex items-center gap-2 rounded-lg border border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950 px-3.5 py-2.5 text-xs font-medium text-emerald-900 dark:text-emerald-100 shadow-lg"
+        >
+          <Check className="w-4 h-4 shrink-0" />
+          <span>{saveSuccessNotice}</span>
+        </div>
+      )}
+
       <OfflineIndicator />
     </div>
   );
