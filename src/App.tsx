@@ -1,36 +1,35 @@
-import { useEffect, useMemo, useState } from 'react';
-import { PanelLeft, Play, Moon, Sun, Columns2, Code2, Eye } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  PanelLeft,
+  Play,
+  Moon,
+  Sun,
+  Columns2,
+  Code2,
+  Eye,
+  GitCommitHorizontal,
+  LogOut,
+  X,
+  Loader2,
+} from 'lucide-react';
 import {
   ConsoleEntry,
+  GitHubUser,
   IdeFile,
   IdeProject,
   ThemeMode,
   ViewMode,
   inferLanguage,
 } from './types/ide';
-import { createStarterProjects } from './data/templates';
+import { createLocalScratchpadProject, createStarterWebTemplateFiles } from './data/templates';
 import { FileSidebar } from './components/FileSidebar';
 import { CodeEditor } from './components/CodeEditor';
 import { PreviewConsole } from './components/PreviewConsole';
+import { GitHubLauncher } from './components/GitHubLauncher';
+import { PWAInstallButton } from './components/PWAInstallButton';
+import { OfflineIndicator } from './components/OfflineIndicator';
 
-const STORAGE_PROJECTS_KEY = 'ipad-ide:projects:v1';
-const STORAGE_ACTIVE_PROJECT_KEY = 'ipad-ide:active-project:v1';
 const STORAGE_THEME_KEY = 'ipad-ide:theme:v1';
-
-function loadInitialProjects(): IdeProject[] {
-  try {
-    const raw = localStorage.getItem(STORAGE_PROJECTS_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed) && parsed.length > 0) {
-        return parsed;
-      }
-    }
-  } catch {
-    // Fallback to starter projects
-  }
-  return createStarterProjects();
-}
 
 function loadInitialTheme(): ThemeMode {
   try {
@@ -48,11 +47,7 @@ function formatTime(): string {
 }
 
 export function App() {
-  const [projects, setProjects] = useState<IdeProject[]>(loadInitialProjects);
-  const [activeProjectId, setActiveProjectId] = useState<string>(() => {
-    const stored = localStorage.getItem(STORAGE_ACTIVE_PROJECT_KEY);
-    return stored || projects[0].id;
-  });
+  const [activeProject, setActiveProject] = useState<IdeProject | null>(null);
   const [theme, setTheme] = useState<ThemeMode>(loadInitialTheme);
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 900 : true
@@ -63,28 +58,39 @@ export function App() {
   const [runNonce, setRunNonce] = useState(1);
   const [consoleEntries, setConsoleEntries] = useState<ConsoleEntry[]>([]);
 
-  const activeProject = useMemo(
-    () => projects.find((p) => p.id === activeProjectId) ?? projects[0],
-    [projects, activeProjectId]
-  );
+  // GitHub auth state
+  const [authConnected, setAuthConnected] = useState(false);
+  const [authConfigured, setAuthConfigured] = useState(true);
+  const [githubUser, setGithubUser] = useState<GitHubUser | null>(null);
 
-  const activeFile = useMemo(
-    () =>
-      activeProject.files.find((f) => f.id === activeProject.activeFileId) ??
-      activeProject.files[0],
-    [activeProject]
-  );
+  // Commit & Push modal state
+  const [commitModalOpen, setCommitModalOpen] = useState(false);
+  const [commitMessage, setCommitMessage] = useState('Update from iPad IDE');
+  const [pushing, setPushing] = useState(false);
+  const [pushError, setPushError] = useState<string | null>(null);
 
-  const openFiles = useMemo(() => {
-    const byId = new Map(activeProject.files.map((f) => [f.id, f]));
-    const resolved = activeProject.openFileIds
-      .map((id) => byId.get(id))
-      .filter((f): f is IdeFile => Boolean(f));
-    if (resolved.length === 0 && activeFile) return [activeFile];
-    return resolved;
-  }, [activeProject, activeFile]);
+  const refreshAuthStatus = useCallback(async () => {
+    try {
+      const res = await fetch('/api/auth/status', { credentials: 'include' });
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        connected: boolean;
+        configured?: boolean;
+        user?: GitHubUser;
+      };
+      setAuthConnected(Boolean(data.connected));
+      setAuthConfigured(data.configured !== false);
+      setGithubUser(data.user ?? null);
+    } catch {
+      // Keep current state on transient fetch error
+    }
+  }, []);
 
-  // Sync theme class on <html>
+  useEffect(() => {
+    void refreshAuthStatus();
+  }, [refreshAuthStatus]);
+
+  // Sync theme class on <html> and browser theme-color meta tag
   useEffect(() => {
     const root = document.documentElement;
     if (theme === 'dark') {
@@ -92,22 +98,16 @@ export function App() {
     } else {
       root.classList.remove('dark');
     }
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) {
+      metaTheme.setAttribute('content', theme === 'dark' ? '#0f172a' : '#ffffff');
+    }
     try {
       localStorage.setItem(STORAGE_THEME_KEY, theme);
     } catch {
       // Ignore storage error
     }
   }, [theme]);
-
-  // Persist projects and active project ID
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_PROJECTS_KEY, JSON.stringify(projects));
-      localStorage.setItem(STORAGE_ACTIVE_PROJECT_KEY, activeProject.id);
-    } catch {
-      // Ignore quota errors
-    }
-  }, [projects, activeProject.id]);
 
   // Listen for console messages from sandboxed preview iframe
   useEffect(() => {
@@ -126,9 +126,18 @@ export function App() {
     return () => window.removeEventListener('message', handleMessage);
   }, []);
 
-  // Global Cmd/Ctrl+Enter or Cmd/Ctrl+S to run preview
+  const handleRun = useCallback(() => {
+    setConsoleEntries([]);
+    setRunNonce((n) => n + 1);
+    if (viewMode === 'editor') {
+      setViewMode('split');
+    }
+  }, [viewMode]);
+
+  // Global Cmd/Ctrl+Enter or Cmd/Ctrl+S to run preview when workspace is open
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (!activeProject) return;
       if ((e.metaKey || e.ctrlKey) && (e.key === 'Enter' || e.key.toLowerCase() === 's')) {
         e.preventDefault();
         handleRun();
@@ -136,128 +145,281 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  });
+  }, [activeProject, handleRun]);
 
-  const handleRun = () => {
-    setConsoleEntries([]);
-    setRunNonce((n) => n + 1);
-    if (viewMode === 'editor') {
-      setViewMode('split');
-    }
-  };
-
-  const updateActiveProject = (updater: (project: IdeProject) => IdeProject) => {
-    setProjects((prev) =>
-      prev.map((project) => (project.id === activeProject.id ? updater(project) : project))
+  const activeFile = useMemo(() => {
+    if (!activeProject) return undefined;
+    return (
+      activeProject.files.find((f) => f.id === activeProject.activeFileId) ??
+      activeProject.files[0]
     );
-  };
+  }, [activeProject]);
 
-  const handleSelectProject = (projectId: string) => {
-    setActiveProjectId(projectId);
-    setConsoleEntries([]);
-    setRunNonce((n) => n + 1);
-  };
+  const openFiles = useMemo(() => {
+    if (!activeProject) return [];
+    const byId = new Map(activeProject.files.map((f) => [f.id, f]));
+    const resolved = activeProject.openFileIds
+      .map((id) => byId.get(id))
+      .filter((f): f is IdeFile => Boolean(f));
+    if (resolved.length === 0 && activeFile) return [activeFile];
+    return resolved;
+  }, [activeProject, activeFile]);
 
-  const handleCreateProject = (name: string) => {
-    const now = Date.now();
-    const idPrefix = `p-${now}`;
-    const htmlId = `${idPrefix}-html`;
-    const cssId = `${idPrefix}-css`;
-    const jsId = `${idPrefix}-js`;
+  const pendingChanges = useMemo(() => {
+    if (!activeProject?.github) {
+      return { upserts: [] as IdeFile[], deletes: [] as string[], total: 0 };
+    }
+    const upserts = activeProject.files.filter(
+      (f) =>
+        Boolean(f.isNew) ||
+        (f.loaded && f.originalContent !== undefined && f.content !== f.originalContent)
+    );
+    const deletes = activeProject.deletedPaths;
+    return {
+      upserts,
+      deletes,
+      total: upserts.length + deletes.length,
+    };
+  }, [activeProject]);
 
-    const newProject: IdeProject = {
-      id: idPrefix,
-      name,
-      activeFileId: htmlId,
-      openFileIds: [htmlId, cssId, jsId],
-      updatedAt: now,
-      files: [
-        {
-          id: htmlId,
-          name: 'index.html',
-          language: 'html',
-          updatedAt: now,
-          content: `<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>${name}</title>
-  <link rel="stylesheet" href="styles.css" />
-</head>
-<body>
-  <main class="container">
-    <h1>${name}</h1>
-    <p>Edit index.html, styles.css, and app.js to start building.</p>
-  </main>
-  <script src="app.js"></script>
-</body>
-</html>`,
-        },
-        {
-          id: cssId,
-          name: 'styles.css',
-          language: 'css',
-          updatedAt: now,
-          content: `body {
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  margin: 0;
-  padding: 32px;
-  background: #ffffff;
-  color: #0f172a;
-}
+  const fetchFileContent = useCallback(
+    async (owner: string, repo: string, branch: string, filePath: string): Promise<string> => {
+      const res = await fetch(
+        `/api/github/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/file?path=${encodeURIComponent(filePath)}&ref=${encodeURIComponent(branch)}`,
+        { credentials: 'include' }
+      );
+      if (!res.ok) {
+        throw new Error(`Failed to fetch ${filePath}`);
+      }
+      const data = (await res.json()) as { content: string };
+      return data.content;
+    },
+    []
+  );
 
-.container {
-  max-width: 640px;
-  margin: 0 auto;
-}`,
-        },
-        {
-          id: jsId,
-          name: 'app.js',
-          language: 'javascript',
-          updatedAt: now,
-          content: `console.log('${name} ready');`,
-        },
-      ],
+  // Lazy-load active file content if not yet fetched from GitHub
+  useEffect(() => {
+    if (!activeProject?.github || !activeFile || activeFile.loaded) return;
+    const { owner, repo, branch } = activeProject.github;
+    let cancelled = false;
+
+    void fetchFileContent(owner, repo, branch, activeFile.name)
+      .then((content) => {
+        if (cancelled) return;
+        setActiveProject((prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            files: prev.files.map((f) =>
+              f.id === activeFile.id
+                ? { ...f, content, originalContent: content, loaded: true }
+                : f
+            ),
+          };
+        });
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setActiveProject((prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            files: prev.files.map((f) =>
+              f.id === activeFile.id
+                ? { ...f, content: '', originalContent: '', loaded: true }
+                : f
+            ),
+          };
+        });
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeProject?.github, activeFile, fetchFileContent]);
+
+  const handleOpenRepo = async (owner: string, repo: string, branch?: string) => {
+    const query = branch ? `?branch=${encodeURIComponent(branch)}` : '';
+    const treeRes = await fetch(
+      `/api/github/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/tree${query}`,
+      { credentials: 'include' }
+    );
+    const treeData = (await treeRes.json()) as {
+      owner: string;
+      repo: string;
+      fullName: string;
+      branch: string;
+      htmlUrl?: string;
+      private?: boolean;
+      empty: boolean;
+      entries: Array<{ path: string; sha: string; size: number }>;
+      error?: string;
     };
 
-    setProjects((prev) => [newProject, ...prev]);
-    setActiveProjectId(newProject.id);
+    if (!treeRes.ok) {
+      throw new Error(treeData.error || 'Failed to open repository');
+    }
+
+    const now = Date.now();
+    const entries = treeData.entries || [];
+
+    // Prioritize key web/readme files to preload immediately for instant editing & preview
+    const priorityNames = new Set([
+      'index.html',
+      'styles.css',
+      'style.css',
+      'app.js',
+      'script.js',
+      'main.js',
+      'README.md',
+      'package.json',
+    ]);
+    const sortedEntries = [...entries].sort((a, b) => {
+      const aPrio = priorityNames.has(a.path) ? 0 : 1;
+      const bPrio = priorityNames.has(b.path) ? 0 : 1;
+      if (aPrio !== bPrio) return aPrio - bPrio;
+      return a.path.localeCompare(b.path);
+    });
+
+    const files: IdeFile[] = sortedEntries.map((entry, idx) => ({
+      id: `gh-${idx}-${entry.sha.slice(0, 8)}`,
+      name: entry.path,
+      language: inferLanguage(entry.path),
+      content: '',
+      loaded: false,
+      updatedAt: now,
+    }));
+
+    // Eagerly fetch up to 6 key files so preview and initial tab load seamlessly
+    const preloadTargets = files.slice(0, 6);
+    await Promise.all(
+      preloadTargets.map(async (target) => {
+        try {
+          const content = await fetchFileContent(
+            treeData.owner,
+            treeData.repo,
+            treeData.branch,
+            target.name
+          );
+          target.content = content;
+          target.originalContent = content;
+          target.loaded = true;
+        } catch {
+          target.content = '';
+          target.originalContent = '';
+          target.loaded = true;
+        }
+      })
+    );
+
+    const initialFile =
+      files.find((f) => f.name === 'index.html') ??
+      files.find((f) => f.name === 'app.js') ??
+      files.find((f) => f.name === 'README.md') ??
+      files[0];
+
+    const initialTabs = files
+      .filter((f) => priorityNames.has(f.name))
+      .slice(0, 4)
+      .map((f) => f.id);
+
+    if (initialFile && !initialTabs.includes(initialFile.id)) {
+      initialTabs.unshift(initialFile.id);
+    }
+
+    setActiveProject({
+      id: `github-${treeData.fullName}`,
+      name: treeData.repo,
+      files,
+      deletedPaths: [],
+      activeFileId: initialFile ? initialFile.id : '',
+      openFileIds: initialTabs,
+      github: {
+        owner: treeData.owner,
+        repo: treeData.repo,
+        fullName: treeData.fullName,
+        branch: treeData.branch,
+        htmlUrl: treeData.htmlUrl,
+        private: treeData.private,
+      },
+      updatedAt: now,
+    });
     setConsoleEntries([]);
     setRunNonce((n) => n + 1);
   };
 
-  const handleDeleteProject = (projectId: string) => {
-    if (projects.length <= 1) return;
-    const remaining = projects.filter((p) => p.id !== projectId);
-    setProjects(remaining);
-    if (activeProject.id === projectId) {
-      setActiveProjectId(remaining[0].id);
+  const handleCreateRepo = async (params: {
+    name: string;
+    description: string;
+    isPrivate: boolean;
+    starterTemplate: 'web' | 'blank';
+  }) => {
+    const templateFiles =
+      params.starterTemplate === 'web' ? createStarterWebTemplateFiles(params.name) : [];
+
+    const res = await fetch('/api/github/repos', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: params.name,
+        description: params.description,
+        isPrivate: params.isPrivate,
+        templateFiles,
+      }),
+    });
+
+    const data = (await res.json()) as {
+      repo?: { owner: string; name: string; defaultBranch: string };
+      error?: string;
+    };
+
+    if (!res.ok || !data.repo) {
+      throw new Error(data.error || 'Failed to create repository');
+    }
+
+    await handleOpenRepo(data.repo.owner, data.repo.name, data.repo.defaultBranch);
+  };
+
+  const handleLogout = async () => {
+    try {
+      await fetch('/api/auth/logout', {
+        method: 'POST',
+        credentials: 'include',
+      });
+    } finally {
+      setAuthConnected(false);
+      setGithubUser(null);
+      if (activeProject?.github) {
+        setActiveProject(null);
+      }
     }
   };
 
   const handleSelectFile = (fileId: string) => {
-    updateActiveProject((project) => ({
-      ...project,
-      activeFileId: fileId,
-      openFileIds: project.openFileIds.includes(fileId)
-        ? project.openFileIds
-        : [...project.openFileIds, fileId],
-    }));
+    setActiveProject((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        activeFileId: fileId,
+        openFileIds: prev.openFileIds.includes(fileId)
+          ? prev.openFileIds
+          : [...prev.openFileIds, fileId],
+      };
+    });
     if (viewMode === 'preview') {
       setViewMode('split');
     }
   };
 
   const handleCloseTab = (fileId: string) => {
-    updateActiveProject((project) => {
-      if (project.openFileIds.length <= 1) return project;
-      const nextOpen = project.openFileIds.filter((id) => id !== fileId);
+    setActiveProject((prev) => {
+      if (!prev || prev.openFileIds.length <= 1) return prev;
+      const nextOpen = prev.openFileIds.filter((id) => id !== fileId);
       const nextActive =
-        project.activeFileId === fileId ? nextOpen[nextOpen.length - 1] : project.activeFileId;
+        prev.activeFileId === fileId ? nextOpen[nextOpen.length - 1] : prev.activeFileId;
       return {
-        ...project,
+        ...prev,
         openFileIds: nextOpen,
         activeFileId: nextActive,
       };
@@ -265,49 +427,81 @@ export function App() {
   };
 
   const handleCreateFile = (name: string) => {
-    if (activeProject.files.some((f) => f.name.toLowerCase() === name.toLowerCase())) {
-      return;
-    }
-    const now = Date.now();
-    const newFile: IdeFile = {
-      id: `f-${now}-${Math.random().toString(36).slice(2, 6)}`,
-      name,
-      language: inferLanguage(name),
-      content: '',
-      updatedAt: now,
-    };
-    updateActiveProject((project) => ({
-      ...project,
-      files: [...project.files, newFile],
-      openFileIds: [...project.openFileIds, newFile.id],
-      activeFileId: newFile.id,
-      updatedAt: now,
-    }));
+    setActiveProject((prev) => {
+      if (!prev) return prev;
+      if (prev.files.some((f) => f.name.toLowerCase() === name.toLowerCase())) {
+        return prev;
+      }
+      const now = Date.now();
+      const newFile: IdeFile = {
+        id: `f-${now}-${Math.random().toString(36).slice(2, 6)}`,
+        name,
+        language: inferLanguage(name),
+        content: '',
+        loaded: true,
+        isNew: true,
+        updatedAt: now,
+      };
+      return {
+        ...prev,
+        files: [...prev.files, newFile],
+        openFileIds: [...prev.openFileIds, newFile.id],
+        activeFileId: newFile.id,
+        deletedPaths: prev.deletedPaths.filter((p) => p !== name),
+        updatedAt: now,
+      };
+    });
   };
 
   const handleRenameFile = (fileId: string, newName: string) => {
-    updateActiveProject((project) => ({
-      ...project,
-      files: project.files.map((f) =>
-        f.id === fileId
-          ? { ...f, name: newName, language: inferLanguage(newName), updatedAt: Date.now() }
-          : f
-      ),
-    }));
+    setActiveProject((prev) => {
+      if (!prev) return prev;
+      const target = prev.files.find((f) => f.id === fileId);
+      if (!target || target.name === newName) return prev;
+
+      const deletedPaths =
+        !target.isNew && !prev.deletedPaths.includes(target.name)
+          ? [...prev.deletedPaths, target.name]
+          : prev.deletedPaths;
+
+      return {
+        ...prev,
+        deletedPaths,
+        files: prev.files.map((f) =>
+          f.id === fileId
+            ? {
+                ...f,
+                name: newName,
+                language: inferLanguage(newName),
+                isNew: true,
+                updatedAt: Date.now(),
+              }
+            : f
+        ),
+      };
+    });
   };
 
   const handleDeleteFile = (fileId: string) => {
-    if (activeProject.files.length <= 1) return;
-    updateActiveProject((project) => {
-      const nextFiles = project.files.filter((f) => f.id !== fileId);
-      const nextOpen = project.openFileIds.filter((id) => id !== fileId);
+    setActiveProject((prev) => {
+      if (!prev || prev.files.length <= 1) return prev;
+      const target = prev.files.find((f) => f.id === fileId);
+      const nextFiles = prev.files.filter((f) => f.id !== fileId);
+      const nextOpen = prev.openFileIds.filter((id) => id !== fileId);
       const nextActive =
-        project.activeFileId === fileId
+        prev.activeFileId === fileId
           ? nextOpen[0] ?? nextFiles[0].id
-          : project.activeFileId;
+          : prev.activeFileId;
+
+      const deletedPaths =
+        target && !target.isNew && !prev.deletedPaths.includes(target.name)
+          ? [...prev.deletedPaths, target.name]
+          : prev.deletedPaths;
+
       return {
-        ...project,
+        ...prev,
         files: nextFiles,
+        deletedPaths,
         openFileIds: nextOpen.length > 0 ? nextOpen : [nextFiles[0].id],
         activeFileId: nextActive,
       };
@@ -315,16 +509,20 @@ export function App() {
   };
 
   const handleChangeContent = (fileId: string, content: string) => {
-    updateActiveProject((project) => ({
-      ...project,
-      updatedAt: Date.now(),
-      files: project.files.map((f) =>
-        f.id === fileId ? { ...f, content, updatedAt: Date.now() } : f
-      ),
-    }));
+    setActiveProject((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        updatedAt: Date.now(),
+        files: prev.files.map((f) =>
+          f.id === fileId ? { ...f, content, updatedAt: Date.now() } : f
+        ),
+      };
+    });
   };
 
   const handleExportProject = () => {
+    if (!activeProject) return;
     const payload = JSON.stringify(activeProject, null, 2);
     const blob = new Blob([payload], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
@@ -335,17 +533,113 @@ export function App() {
     URL.revokeObjectURL(url);
   };
 
-  const handleResetWorkspace = () => {
-    const starters = createStarterProjects();
-    setProjects(starters);
-    setActiveProjectId(starters[0].id);
-    setConsoleEntries([]);
-    setRunNonce((n) => n + 1);
+  const handlePushCommit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeProject?.github || pendingChanges.total === 0) return;
+
+    setPushing(true);
+    setPushError(null);
+    try {
+      const { owner, repo, branch } = activeProject.github;
+      const res = await fetch(
+        `/api/github/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/commit`,
+        {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            branch,
+            message: commitMessage.trim() || 'Update from iPad IDE',
+            upserts: pendingChanges.upserts.map((f) => ({ path: f.name, content: f.content })),
+            deletes: pendingChanges.deletes,
+          }),
+        }
+      );
+
+      const data = (await res.json()) as { ok?: boolean; error?: string };
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to push commit');
+      }
+
+      setActiveProject((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          deletedPaths: [],
+          files: prev.files.map((f) => ({
+            ...f,
+            isNew: false,
+            originalContent: f.loaded ? f.content : f.originalContent,
+          })),
+        };
+      });
+      setCommitModalOpen(false);
+    } catch (err) {
+      setPushError(err instanceof Error ? err.message : 'Push failed');
+    } finally {
+      setPushing(false);
+    }
   };
 
+  // Empty-space landing view when no repository is open
+  if (!activeProject) {
+    return (
+      <div className="h-dvh w-screen flex flex-col overflow-hidden bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
+        <header className="h-13 shrink-0 px-4 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-4">
+          <span className="text-sm font-semibold tracking-tight whitespace-nowrap shrink-0">
+            iPad IDE
+          </span>
+
+          <div className="flex items-center gap-2 shrink-0">
+            {authConnected && githubUser && (
+              <div className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
+                <span className="font-medium">@{githubUser.login}</span>
+                <button
+                  type="button"
+                  onClick={() => void handleLogout()}
+                  className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1.5"
+                  title="Disconnect GitHub"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Disconnect</span>
+                </button>
+              </div>
+            )}
+
+            <PWAInstallButton />
+
+            <button
+              type="button"
+              onClick={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
+              className="min-h-[38px] min-w-[38px] inline-flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+              aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+            >
+              {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            </button>
+          </div>
+        </header>
+
+        <GitHubLauncher
+          connected={authConnected}
+          configured={authConfigured}
+          user={githubUser}
+          onAuthChanged={refreshAuthStatus}
+          onOpenRepo={handleOpenRepo}
+          onCreateRepo={handleCreateRepo}
+          onOpenScratchpad={() => {
+            setActiveProject(createLocalScratchpadProject());
+            setConsoleEntries([]);
+            setRunNonce((n) => n + 1);
+          }}
+        />
+        <OfflineIndicator />
+      </div>
+    );
+  }
+
   return (
-    <div className="h-screen w-screen flex flex-col overflow-hidden bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
-      {/* Workspace Top Bar */}
+    <div className="h-dvh w-screen flex flex-col overflow-hidden bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
+      {/* Active Workspace Top Bar */}
       <header className="h-13 shrink-0 px-3 sm:px-4 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-4">
         <div className="flex items-center gap-2.5 min-w-0">
           <button
@@ -359,14 +653,18 @@ export function App() {
           </button>
 
           <div className="flex items-center gap-2 min-w-0 text-sm">
-            <span className="font-semibold tracking-tight whitespace-nowrap shrink-0">
+            <button
+              type="button"
+              onClick={() => setActiveProject(null)}
+              className="font-semibold tracking-tight whitespace-nowrap shrink-0 hover:text-blue-600 dark:hover:text-blue-400 transition-colors"
+            >
               iPad IDE
-            </span>
+            </button>
             <span className="text-slate-300 dark:text-slate-700" aria-hidden="true">
               /
             </span>
             <span className="text-slate-600 dark:text-slate-300 truncate font-medium">
-              {activeProject.name}
+              {activeProject.github ? activeProject.github.fullName : activeProject.name}
             </span>
           </div>
         </div>
@@ -411,14 +709,36 @@ export function App() {
           </button>
         </div>
 
-        {/* Theme & Run Action */}
+        {/* Commit/Push, Theme & Run Actions */}
         <div className="flex items-center gap-2 shrink-0">
+          {activeProject.github && (
+            <button
+              type="button"
+              disabled={pendingChanges.total === 0}
+              onClick={() => {
+                setPushError(null);
+                setCommitModalOpen(true);
+              }}
+              className="min-h-[38px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 disabled:opacity-45 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+              title="Commit and push changes to GitHub"
+            >
+              <GitCommitHorizontal className="w-3.5 h-3.5" />
+              <span>Push</span>
+              {pendingChanges.total > 0 && (
+                <span className="font-mono tabular-nums text-amber-600 dark:text-amber-400">
+                  {pendingChanges.total}
+                </span>
+              )}
+            </button>
+          )}
+
+          <PWAInstallButton />
+
           <button
             type="button"
             onClick={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
             className="min-h-[38px] min-w-[38px] inline-flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
             aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
-            title={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
           >
             {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
           </button>
@@ -439,17 +759,13 @@ export function App() {
         {sidebarOpen && (
           <div className="absolute md:static inset-y-0 left-0 z-20 h-full shadow-lg md:shadow-none">
             <FileSidebar
-              projects={projects}
-              activeProject={activeProject}
-              onSelectProject={handleSelectProject}
-              onCreateProject={handleCreateProject}
-              onDeleteProject={handleDeleteProject}
+              project={activeProject}
               onSelectFile={handleSelectFile}
               onCreateFile={handleCreateFile}
               onRenameFile={handleRenameFile}
               onDeleteFile={handleDeleteFile}
               onExportProject={handleExportProject}
-              onResetWorkspace={handleResetWorkspace}
+              onCloseProject={() => setActiveProject(null)}
             />
           </div>
         )}
@@ -477,6 +793,84 @@ export function App() {
           )}
         </main>
       </div>
+
+      {/* Commit & Push Modal */}
+      {commitModalOpen && activeProject.github && (
+        <div className="fixed inset-0 z-40 bg-slate-950/50 flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-xl">
+            <div className="flex items-center justify-between mb-4">
+              <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                Commit &amp; Push to {activeProject.github.branch}
+              </h2>
+              <button
+                type="button"
+                onClick={() => setCommitModalOpen(false)}
+                className="p-1.5 rounded-md text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                aria-label="Close"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handlePushCommit} className="space-y-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                  Commit Message
+                </label>
+                <input
+                  type="text"
+                  value={commitMessage}
+                  onChange={(e) => setCommitMessage(e.target.value)}
+                  autoFocus
+                  className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                />
+              </div>
+
+              <div className="max-h-36 overflow-y-auto ide-scroll rounded-lg border border-slate-200 dark:border-slate-800 p-2.5 space-y-1 text-xs font-mono">
+                {pendingChanges.upserts.map((f) => (
+                  <div key={f.id} className="flex items-center justify-between gap-2 text-slate-700 dark:text-slate-300">
+                    <span className="truncate">{f.name}</span>
+                    <span className="text-amber-600 dark:text-amber-400 shrink-0">
+                      {f.isNew ? 'ADDED' : 'MODIFIED'}
+                    </span>
+                  </div>
+                ))}
+                {pendingChanges.deletes.map((delPath) => (
+                  <div key={delPath} className="flex items-center justify-between gap-2 text-slate-700 dark:text-slate-300">
+                    <span className="truncate">{delPath}</span>
+                    <span className="text-red-600 dark:text-red-400 shrink-0">DELETED</span>
+                  </div>
+                ))}
+              </div>
+
+              {pushError && (
+                <p role="alert" className="text-xs text-red-600 dark:text-red-400">
+                  {pushError}
+                </p>
+              )}
+
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setCommitModalOpen(false)}
+                  className="min-h-[40px] px-4 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={pushing}
+                  className="min-h-[40px] px-4 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                >
+                  {pushing && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>Push Commit</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+      <OfflineIndicator />
     </div>
   );
 }

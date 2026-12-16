@@ -1,27 +1,71 @@
 import { IdeProject } from '../types/ide';
 
-export function createStarterProjects(): IdeProject[] {
-  const now = Date.now();
-
+export function createStarterWebTemplateFiles(title: string): Array<{ path: string; content: string }> {
   return [
     {
-      id: 'proj-canvas-sketch',
-      name: 'Orbit Sketch',
-      activeFileId: 'f-orbit-js',
-      openFileIds: ['f-orbit-html', 'f-orbit-css', 'f-orbit-js'],
-      updatedAt: now,
-      files: [
-        {
-          id: 'f-orbit-html',
-          name: 'index.html',
-          language: 'html',
-          updatedAt: now,
-          content: `<!DOCTYPE html>
+      path: 'index.html',
+      content: `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Orbit Sketch</title>
+  <title>${title}</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <main class="container">
+    <h1>${title}</h1>
+    <p>Edit index.html, styles.css, and app.js, then commit and push back to GitHub.</p>
+  </main>
+  <script src="app.js"></script>
+</body>
+</html>`,
+    },
+    {
+      path: 'styles.css',
+      content: `body {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  margin: 0;
+  padding: 32px;
+  background: #ffffff;
+  color: #0f172a;
+}
+
+.container {
+  max-width: 640px;
+  margin: 0 auto;
+}`,
+    },
+    {
+      path: 'app.js',
+      content: `console.log('${title} initialized');`,
+    },
+  ];
+}
+
+export function createLocalScratchpadProject(): IdeProject {
+  const now = Date.now();
+
+  return {
+    id: `scratchpad-${now}`,
+    name: 'Local Scratchpad',
+    activeFileId: 'f-scratch-js',
+    openFileIds: ['f-scratch-html', 'f-scratch-css', 'f-scratch-js'],
+    deletedPaths: [],
+    updatedAt: now,
+    files: [
+      {
+        id: 'f-scratch-html',
+        name: 'index.html',
+        language: 'html',
+        loaded: true,
+        updatedAt: now,
+        content: `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Scratchpad</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -39,13 +83,14 @@ export function createStarterProjects(): IdeProject[] {
   <script src="app.js"></script>
 </body>
 </html>`,
-        },
-        {
-          id: 'f-orbit-css',
-          name: 'styles.css',
-          language: 'css',
-          updatedAt: now,
-          content: `* {
+      },
+      {
+        id: 'f-scratch-css',
+        name: 'styles.css',
+        language: 'css',
+        loaded: true,
+        updatedAt: now,
+        content: `* {
   box-sizing: border-box;
   margin: 0;
   padding: 0;
@@ -97,10 +142,6 @@ button {
   cursor: pointer;
 }
 
-button:hover {
-  background: #334155;
-}
-
 #canvas {
   flex: 1;
   width: 100%;
@@ -115,13 +156,14 @@ button:hover {
   font-size: 12px;
   color: #94a3b8;
 }`,
-        },
-        {
-          id: 'f-orbit-js',
-          name: 'app.js',
-          language: 'javascript',
-          updatedAt: now,
-          content: `const canvas = document.getElementById('canvas');
+      },
+      {
+        id: 'f-scratch-js',
+        name: 'app.js',
+        language: 'javascript',
+        loaded: true,
+        updatedAt: now,
+        content: `const canvas = document.getElementById('canvas');
 const ctx = canvas.getContext('2d');
 const toggleBtn = document.getElementById('toggleBtn');
 const pulseBtn = document.getElementById('pulseBtn');
@@ -141,30 +183,19 @@ function resize() {
 window.addEventListener('resize', resize);
 resize();
 
-canvas.addEventListener('pointermove', (e) => {
-  if (e.buttons === 1 || e.pointerType === 'touch') {
-    const rect = canvas.getBoundingClientRect();
-    anchor.x = (e.clientX - rect.left) / rect.width;
-    anchor.y = (e.clientY - rect.top) / rect.height;
-  }
-});
-
 canvas.addEventListener('pointerdown', (e) => {
   const rect = canvas.getBoundingClientRect();
   anchor.x = (e.clientX - rect.left) / rect.width;
   anchor.y = (e.clientY - rect.top) / rect.height;
-  console.log('Anchor moved to', anchor.x.toFixed(2), anchor.y.toFixed(2));
 });
 
 toggleBtn.addEventListener('click', () => {
   running = !running;
   toggleBtn.textContent = running ? 'Pause' : 'Resume';
-  console.info('Animation', running ? 'resumed' : 'paused');
 });
 
 pulseBtn.addEventListener('click', () => {
   rings = rings >= 12 ? 3 : rings + 1;
-  console.log('Rings count:', rings);
 });
 
 function draw() {
@@ -195,165 +226,12 @@ function draw() {
     ctx.fill();
   }
 
-  if (running) {
-    angle += 0.025;
-  }
+  if (running) angle += 0.025;
   requestAnimationFrame(draw);
 }
 
-console.log('Orbit Sketch initialized');
 draw();`,
-        },
-      ],
-    },
-    {
-      id: 'proj-notes-pad',
-      name: 'Quick Timer',
-      activeFileId: 'f-timer-js',
-      openFileIds: ['f-timer-html', 'f-timer-css', 'f-timer-js'],
-      updatedAt: now - 60000,
-      files: [
-        {
-          id: 'f-timer-html',
-          name: 'index.html',
-          language: 'html',
-          updatedAt: now - 60000,
-          content: `<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Quick Timer</title>
-  <link rel="stylesheet" href="styles.css" />
-</head>
-<body>
-  <section class="card">
-    <p class="label">Focus Session</p>
-    <div id="display" class="time">25:00</div>
-    <div class="controls">
-      <button id="startBtn" class="primary" type="button">Start</button>
-      <button id="resetBtn" type="button">Reset</button>
-    </div>
-  </section>
-  <script src="app.js"></script>
-</body>
-</html>`,
-        },
-        {
-          id: 'f-timer-css',
-          name: 'styles.css',
-          language: 'css',
-          updatedAt: now - 60000,
-          content: `body {
-  margin: 0;
-  min-height: 100vh;
-  display: grid;
-  place-items: center;
-  background: #f8fafc;
-  color: #0f172a;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-}
-
-.card {
-  background: #ffffff;
-  border: 1px solid #e2e8f0;
-  border-radius: 16px;
-  padding: 32px 40px;
-  text-align: center;
-  min-width: 280px;
-}
-
-.label {
-  font-size: 13px;
-  color: #64748b;
-  margin: 0 0 8px;
-}
-
-.time {
-  font-size: 56px;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-  letter-spacing: -0.03em;
-  margin-bottom: 24px;
-}
-
-.controls {
-  display: flex;
-  justify-content: center;
-  gap: 10px;
-}
-
-button {
-  padding: 10px 20px;
-  border-radius: 8px;
-  border: 1px solid #cbd5e1;
-  background: #ffffff;
-  color: #0f172a;
-  font-size: 14px;
-  font-weight: 500;
-  cursor: pointer;
-}
-
-button.primary {
-  background: #2563eb;
-  border-color: #2563eb;
-  color: #ffffff;
-}`,
-        },
-        {
-          id: 'f-timer-js',
-          name: 'app.js',
-          language: 'javascript',
-          updatedAt: now - 60000,
-          content: `const display = document.getElementById('display');
-const startBtn = document.getElementById('startBtn');
-const resetBtn = document.getElementById('resetBtn');
-
-let seconds = 25 * 60;
-let intervalId = null;
-
-function render() {
-  const mins = String(Math.floor(seconds / 60)).padStart(2, '0');
-  const secs = String(seconds % 60).padStart(2, '0');
-  display.textContent = mins + ':' + secs;
-}
-
-startBtn.addEventListener('click', () => {
-  if (intervalId) {
-    clearInterval(intervalId);
-    intervalId = null;
-    startBtn.textContent = 'Start';
-    console.log('Timer paused at', display.textContent);
-    return;
-  }
-
-  startBtn.textContent = 'Pause';
-  console.log('Timer started');
-  intervalId = setInterval(() => {
-    if (seconds > 0) {
-      seconds -= 1;
-      render();
-    } else {
-      clearInterval(intervalId);
-      intervalId = null;
-      startBtn.textContent = 'Start';
-      console.info('Session complete');
-    }
-  }, 1000);
-});
-
-resetBtn.addEventListener('click', () => {
-  clearInterval(intervalId);
-  intervalId = null;
-  seconds = 25 * 60;
-  startBtn.textContent = 'Start';
-  render();
-  console.log('Timer reset');
-});
-
-render();`,
-        },
-      ],
-    },
-  ];
+      },
+    ],
+  };
 }

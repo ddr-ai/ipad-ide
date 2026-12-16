@@ -1,5 +1,8 @@
 {
   "name": "iPad IDE",
   "description": "A touch-friendly web IDE for iPad and desktop with multi-file editing, quick symbol bar, live HTML/CSS/JS preview, and interactive console.",
-  "requestFramePermissions": []
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
 }

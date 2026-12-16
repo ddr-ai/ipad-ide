@@ -5,16 +5,48 @@ export interface IdeFile {
   name: string;
   language: FileLanguage;
   content: string;
+  loaded: boolean;
+  originalContent?: string;
+  isNew?: boolean;
   updatedAt: number;
+}
+
+export interface GitHubRepoMeta {
+  owner: string;
+  repo: string;
+  fullName: string;
+  branch: string;
+  htmlUrl?: string;
+  private?: boolean;
 }
 
 export interface IdeProject {
   id: string;
   name: string;
   files: IdeFile[];
+  deletedPaths: string[];
   activeFileId: string;
   openFileIds: string[];
+  github?: GitHubRepoMeta;
   updatedAt: number;
+}
+
+export interface GitHubUser {
+  login: string;
+  name: string | null;
+  avatarUrl: string;
+}
+
+export interface GitHubRepoSummary {
+  id: number;
+  name: string;
+  fullName: string;
+  owner: string;
+  private: boolean;
+  description: string;
+  defaultBranch: string;
+  updatedAt?: string;
+  htmlUrl: string;
 }
 
 export type ViewMode = 'split' | 'editor' | 'preview';
@@ -31,8 +63,16 @@ export interface ConsoleEntry {
 export function inferLanguage(filename: string): FileLanguage {
   const lower = filename.toLowerCase();
   if (lower.endsWith('.html') || lower.endsWith('.htm')) return 'html';
-  if (lower.endsWith('.css')) return 'css';
-  if (lower.endsWith('.js') || lower.endsWith('.mjs') || lower.endsWith('.jsx')) return 'javascript';
+  if (lower.endsWith('.css') || lower.endsWith('.scss')) return 'css';
+  if (
+    lower.endsWith('.js') ||
+    lower.endsWith('.mjs') ||
+    lower.endsWith('.jsx') ||
+    lower.endsWith('.ts') ||
+    lower.endsWith('.tsx')
+  ) {
+    return 'javascript';
+  }
   if (lower.endsWith('.json')) return 'json';
   if (lower.endsWith('.md') || lower.endsWith('.markdown')) return 'markdown';
   return 'text';

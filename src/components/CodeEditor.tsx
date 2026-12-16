@@ -215,6 +215,14 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
     );
   }
 
+  if (!file.loaded) {
+    return (
+      <div className="flex-1 flex items-center justify-center bg-white dark:bg-slate-950 text-xs text-slate-500">
+        Loading {file.name}...
+      </div>
+    );
+  }
+
   return (
     <div className="flex-1 min-w-0 min-h-0 flex flex-col bg-white dark:bg-slate-950">
       {/* File Tabs + Editor Utility Controls */}
