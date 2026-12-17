@@ -304,6 +304,123 @@ app.get('/api/github/repos/:owner/:repo/branches', async (req, res) => {
   }
 });
 
+function isValidGitBranchName(branch: string): boolean {
+  if (!branch || branch.length > 200) return false;
+  if (branch.startsWith('/') || branch.endsWith('/') || branch.startsWith('.') || branch.endsWith('.')) {
+    return false;
+  }
+  if (branch.endsWith('.lock') || branch.includes('..') || branch.includes('//') || branch.includes('@{')) {
+    return false;
+  }
+  if (/[\s~^:?*[\]\\]/.test(branch) || /[\x00-\x1f\x7f]/.test(branch)) {
+    return false;
+  }
+  return true;
+}
+
+// 3c. Create a new branch from an existing source branch (or repo default branch)
+app.post('/api/github/repos/:owner/:repo/branches', async (req, res) => {
+  if (!isAllowedRequestOrigin(req)) {
+    res.status(403).json({ error: 'Forbidden origin' });
+    return;
+  }
+  const token = extractBearerToken(req, res);
+  if (!token) return;
+
+  const { owner, repo } = req.params;
+  if (!VALID_GITHUB_SEGMENT.test(owner) || !VALID_GITHUB_SEGMENT.test(repo)) {
+    res.status(400).json({ error: 'Invalid owner or repository name' });
+    return;
+  }
+
+  const body = (req.body || {}) as {
+    newBranch?: string;
+    sourceBranch?: string;
+  };
+
+  const newBranch = typeof body.newBranch === 'string' ? body.newBranch.trim() : '';
+  if (!isValidGitBranchName(newBranch)) {
+    res.status(400).json({
+      error:
+        'Invalid branch name. Avoid spaces, "..", or special characters like ~ ^ : ? * [ \\',
+    });
+    return;
+  }
+
+  try {
+    let sourceBranch = typeof body.sourceBranch === 'string' ? body.sourceBranch.trim() : '';
+    if (!sourceBranch) {
+      const repoRes = await githubFetch(
+        token,
+        `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`
+      );
+      if (!repoRes.ok) {
+        const errMsg = await readGitHubErrorMessage(repoRes, 'Repository not found');
+        res.status(repoRes.status).json({ error: errMsg });
+        return;
+      }
+      const repoMeta = (await repoRes.json()) as { default_branch?: string };
+      sourceBranch = repoMeta.default_branch || 'main';
+    }
+
+    if (!isValidGitBranchName(sourceBranch)) {
+      res.status(400).json({ error: 'Invalid source branch name' });
+      return;
+    }
+
+    const refRes = await githubFetch(
+      token,
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/ref/heads/${encodeBranchPath(sourceBranch)}`
+    );
+    if (!refRes.ok) {
+      const errMsg = await readGitHubErrorMessage(
+        refRes,
+        `Could not read source branch "${sourceBranch}"`
+      );
+      res.status(refRes.status).json({ error: errMsg });
+      return;
+    }
+
+    const refData = (await refRes.json()) as { object?: { sha?: string } };
+    const sourceSha = refData.object?.sha;
+    if (!sourceSha) {
+      res.status(400).json({ error: `Source branch "${sourceBranch}" has no commits to clone.` });
+      return;
+    }
+
+    const createRes = await githubFetch(
+      token,
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/refs`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ref: `refs/heads/${newBranch}`,
+          sha: sourceSha,
+        }),
+      }
+    );
+
+    if (!createRes.ok) {
+      const errMsg = await readGitHubErrorMessage(
+        createRes,
+        `Failed to create branch "${newBranch}"`
+      );
+      res.status(createRes.status).json({ error: errMsg });
+      return;
+    }
+
+    res.status(201).json({
+      ok: true,
+      branch: newBranch,
+      sourceBranch,
+      sha: sourceSha,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to create branch' });
+  }
+});
+
 // 4. Fetch repository file tree
 app.get('/api/github/repos/:owner/:repo/tree', async (req, res) => {
   const token = extractBearerToken(req, res);

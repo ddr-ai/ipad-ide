@@ -8,15 +8,14 @@ import {
   Columns2,
   Code2,
   Eye,
-  Save,
   KeyRound,
   LogOut,
   X,
   Loader2,
   Check,
-  GitBranch,
   MessageSquare,
   AlertCircle,
+  CloudUpload,
 } from 'lucide-react';
 import {
   ConsoleEntry,
@@ -48,6 +47,7 @@ import {
 import { AuthIntent, useGitHubPat } from './hooks/useGitHubPat';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
+import { GitHubBranchMenu } from './components/GitHubBranchMenu';
 import {
   PythonOutputEntry,
   PythonRuntimeStatus,
@@ -124,13 +124,16 @@ export function App() {
   const [githubModalMode, setGithubModalMode] = useState<GitHubModalMode>('none');
   const pendingAuthIntentRef = useRef<AuthIntent>(null);
 
-  // Save (Commit & Push) state
+  // Save & Auto-Sync (Commit & Push) state
   const [saveModalOpen, setSaveModalOpen] = useState(false);
   const [commitMessage, setCommitMessage] = useState('Update from iPad IDE');
   const [saving, setSaving] = useState(false);
+  const [autoSyncEnabled, setAutoSyncEnabled] = useState(true);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saveSuccessNotice, setSaveSuccessNotice] = useState<string | null>(null);
   const [saveErrorToast, setSaveErrorToast] = useState<string | null>(null);
+  const autoSyncTimerRef = useRef<number | null>(null);
+  const lastAutoSyncSignatureRef = useRef<string>('');
   const [jumpTarget, setJumpTarget] = useState<{
     fileId: string;
     line: number;
@@ -533,15 +536,29 @@ export function App() {
   }, [pendingChanges]);
 
   const pushChangesToGitHub = useCallback(
-    async (customMessage?: string) => {
-      if (!activeProject?.github || pendingChanges.total === 0 || saving) return;
+    async (options?: {
+      customMessage?: string;
+      targetBranch?: string;
+      silent?: boolean;
+    }): Promise<boolean> => {
+      if (!activeProject?.github || pendingChanges.total === 0 || saving) return false;
+
+      const { owner, repo } = activeProject.github;
+      const branch = options?.targetBranch || activeProject.github.branch;
+      const upsertsSnapshot = pendingChanges.upserts.map((f) => ({
+        path: f.name,
+        content: f.content,
+      }));
+      const deletesSnapshot = [...pendingChanges.deletes];
+      const pushedContentByPath = new Map(upsertsSnapshot.map((u) => [u.path, u.content]));
+      const pushedDeletesSet = new Set(deletesSnapshot);
 
       setSaving(true);
       setSaveError(null);
-      setSaveErrorToast(null);
+      if (!options?.silent) setSaveErrorToast(null);
       try {
-        const { owner, repo, branch } = activeProject.github;
-        const message = (customMessage ?? buildAutoCommitMessage()).trim() || 'Update from iPad IDE';
+        const message =
+          (options?.customMessage ?? buildAutoCommitMessage()).trim() || 'Update from iPad IDE';
         const res = await fetch(
           `/api/github/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/commit`,
           {
@@ -553,8 +570,8 @@ export function App() {
             body: JSON.stringify({
               branch,
               message,
-              upserts: pendingChanges.upserts.map((f) => ({ path: f.name, content: f.content })),
-              deletes: pendingChanges.deletes,
+              upserts: upsertsSnapshot,
+              deletes: deletesSnapshot,
             }),
           }
         );
@@ -568,33 +585,86 @@ export function App() {
           throw new Error(data.error || 'Failed to commit and push changes');
         }
 
+        // Only mark the exact pushed file snapshots as synced so concurrent edits stay queued
         setActiveProject((prev) => {
           if (!prev) return prev;
           return {
             ...prev,
-            deletedPaths: [],
-            files: prev.files.map((f) => ({
-              ...f,
-              isNew: false,
-              originalContent: f.loaded ? f.content : f.originalContent,
-            })),
+            deletedPaths: prev.deletedPaths.filter((p) => !pushedDeletesSet.has(p)),
+            files: prev.files.map((f) => {
+              const pushedContent = pushedContentByPath.get(f.name);
+              if (pushedContent !== undefined) {
+                return {
+                  ...f,
+                  isNew: false,
+                  originalContent: pushedContent,
+                };
+              }
+              return f;
+            }),
           };
         });
         setSaveModalOpen(false);
         const shortSha = data.commitSha ? ` · ${data.commitSha.slice(0, 7)}` : '';
-        setSaveSuccessNotice(`Pushed to ${owner}/${repo} (${branch})${shortSha}`);
-        window.setTimeout(() => setSaveSuccessNotice(null), 4500);
+        setSaveSuccessNotice(`Synced to ${owner}/${repo} (${branch})${shortSha}`);
+        window.setTimeout(() => setSaveSuccessNotice(null), 4000);
+        return true;
       } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Save failed';
+        const msg = err instanceof Error ? err.message : 'Sync failed';
         setSaveError(msg);
         setSaveErrorToast(msg);
         window.setTimeout(() => setSaveErrorToast(null), 6000);
+        return false;
       } finally {
         setSaving(false);
       }
     },
     [activeProject, buildAutoCommitMessage, getAuthHeaders, pendingChanges, saving]
   );
+
+  // Debounced Auto-Sync: automatically commits & pushes edits to the active GitHub branch
+  const pendingSignature = useMemo(() => {
+    if (!activeProject?.github || pendingChanges.total === 0) return '';
+    const uSig = pendingChanges.upserts.map((f) => `${f.name}:${f.updatedAt}:${f.content.length}`).join('|');
+    const dSig = pendingChanges.deletes.join('|');
+    return `${activeProject.github.fullName}@${activeProject.github.branch}::${uSig}::${dSig}`;
+  }, [activeProject?.github, pendingChanges]);
+
+  useEffect(() => {
+    if (autoSyncTimerRef.current !== null) {
+      window.clearTimeout(autoSyncTimerRef.current);
+      autoSyncTimerRef.current = null;
+    }
+
+    if (!autoSyncEnabled || !activeProject?.github || pendingChanges.total === 0 || saving || saveModalOpen) {
+      return;
+    }
+
+    // Avoid infinite retry loop if the exact same change signature just failed
+    if (pendingSignature && pendingSignature === lastAutoSyncSignatureRef.current) {
+      return;
+    }
+
+    autoSyncTimerRef.current = window.setTimeout(() => {
+      lastAutoSyncSignatureRef.current = pendingSignature;
+      void pushChangesToGitHub({ silent: true });
+    }, 2500);
+
+    return () => {
+      if (autoSyncTimerRef.current !== null) {
+        window.clearTimeout(autoSyncTimerRef.current);
+        autoSyncTimerRef.current = null;
+      }
+    };
+  }, [
+    autoSyncEnabled,
+    activeProject?.github,
+    pendingChanges.total,
+    pendingSignature,
+    pushChangesToGitHub,
+    saveModalOpen,
+    saving,
+  ]);
 
   // Global Cmd/Ctrl+Enter to run, Cmd/Ctrl+S to immediately Commit & Push (or Run in local workspace)
   useEffect(() => {
@@ -1007,8 +1077,85 @@ export function App() {
 
   const handleSaveAndPush = async (e: React.FormEvent) => {
     e.preventDefault();
-    await pushChangesToGitHub(commitMessage);
+    await pushChangesToGitHub({ customMessage: commitMessage });
   };
+
+  const handleCreateAndPushBranch = useCallback(
+    async (newBranch: string, sourceBranch: string) => {
+      if (!activeProject?.github) return;
+      const { owner, repo, branch: currentBranch } = activeProject.github;
+
+      const res = await fetch(
+        `/api/github/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/branches`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...getAuthHeaders(),
+          },
+          body: JSON.stringify({ newBranch, sourceBranch }),
+        }
+      );
+      const data = (await res.json()) as { ok?: boolean; branch?: string; error?: string };
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to create branch on GitHub');
+      }
+
+      const createdBranch = data.branch || newBranch;
+
+      // If cloning from the current branch, stay on the current workspace and push any local updates straight to the new branch
+      if (sourceBranch === currentBranch) {
+        setActiveProject((prev) =>
+          prev && prev.github
+            ? { ...prev, github: { ...prev.github, branch: createdBranch } }
+            : prev
+        );
+        if (pendingChanges.total > 0) {
+          await pushChangesToGitHub({
+            targetBranch: createdBranch,
+            customMessage: buildAutoCommitMessage(),
+          });
+        } else {
+          setSaveSuccessNotice(`Created & synced branch ${createdBranch} on ${owner}/${repo}`);
+          window.setTimeout(() => setSaveSuccessNotice(null), 4000);
+        }
+      } else {
+        // Cloning a different branch: switch workspace to the new branch on GitHub
+        await handleImportRepo(owner, repo, createdBranch);
+        setSaveSuccessNotice(`Created & synced branch ${createdBranch} from ${sourceBranch}`);
+        window.setTimeout(() => setSaveSuccessNotice(null), 4000);
+      }
+    },
+    [activeProject, buildAutoCommitMessage, getAuthHeaders, pendingChanges.total, pushChangesToGitHub]
+  );
+
+  const handleSwitchBranch = useCallback(
+    async (targetBranch: string) => {
+      if (!activeProject?.github) return;
+      const { owner, repo } = activeProject.github;
+      if (pendingChanges.total > 0) {
+        const pushed = await pushChangesToGitHub();
+        if (!pushed) {
+          throw new Error('Could not sync current branch changes before switching.');
+        }
+      }
+      await handleImportRepo(owner, repo, targetBranch);
+      setSaveSuccessNotice(`Switched to ${owner}/${repo} (${targetBranch})`);
+      window.setTimeout(() => setSaveSuccessNotice(null), 3500);
+    },
+    [activeProject, pendingChanges.total, pushChangesToGitHub]
+  );
+
+  const handlePullLatest = useCallback(async () => {
+    if (!activeProject?.github) return;
+    const { owner, repo, branch } = activeProject.github;
+    if (pendingChanges.total > 0) {
+      await pushChangesToGitHub();
+    }
+    await handleImportRepo(owner, repo, branch);
+    setSaveSuccessNotice(`Pulled latest from ${owner}/${repo} (${branch})`);
+    window.setTimeout(() => setSaveSuccessNotice(null), 3500);
+  }, [activeProject, pendingChanges.total, pushChangesToGitHub]);
 
   const handleOpenAiAssistant = useCallback(() => {
     setRunnerMode('ai');
@@ -1054,7 +1201,15 @@ export function App() {
               ? prev.openFileIds
               : [...prev.openFileIds, existing.id],
             files: prev.files.map((f) =>
-              f.id === existing.id ? { ...f, content, loaded: true, updatedAt: now } : f
+              f.id === existing.id
+                ? {
+                    ...f,
+                    content,
+                    loaded: true,
+                    isNew: f.originalContent === undefined ? true : f.isNew,
+                    updatedAt: now,
+                  }
+                : f
             ),
             updatedAt: now,
           };
@@ -1128,13 +1283,19 @@ export function App() {
                   {activeProject.github ? activeProject.github.fullName : activeProject.name}
                 </span>
                 {activeProject.github && (
-                  <span
-                    className="hidden sm:inline-flex items-center gap-1 text-xs font-mono text-slate-500 dark:text-slate-400 shrink-0"
-                    title={`Imported branch: ${activeProject.github.branch}`}
-                  >
-                    <GitBranch className="w-3 h-3" />
-                    <span>{activeProject.github.branch}</span>
-                  </span>
+                  <GitHubBranchMenu
+                    owner={activeProject.github.owner}
+                    repo={activeProject.github.repo}
+                    currentBranch={activeProject.github.branch}
+                    pendingCount={pendingChanges.total}
+                    saving={saving}
+                    autoSyncEnabled={autoSyncEnabled}
+                    onToggleAutoSync={setAutoSyncEnabled}
+                    getAuthHeaders={getAuthHeaders}
+                    onSwitchBranch={handleSwitchBranch}
+                    onCreateAndPushBranch={handleCreateAndPushBranch}
+                    onPullLatest={handlePullLatest}
+                  />
                 )}
               </>
             )}
@@ -1220,15 +1381,23 @@ export function App() {
                 type="button"
                 disabled={pendingChanges.total === 0 || saving}
                 onClick={() => void pushChangesToGitHub()}
-                className="min-h-[38px] px-3.5 rounded-l-lg bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-200 dark:disabled:bg-slate-800 disabled:text-slate-400 dark:disabled:text-slate-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
-                title={`Commit & push changes directly to ${activeProject.github.fullName} (${activeProject.github.branch})`}
+                className="min-h-[38px] px-3.5 rounded-l-lg bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-200 dark:disabled:bg-slate-800 disabled:text-slate-500 dark:disabled:text-slate-400 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                title={
+                  pendingChanges.total > 0
+                    ? `Push ${pendingChanges.total} change(s) to ${activeProject.github.fullName} (${activeProject.github.branch})`
+                    : `All changes synced to ${activeProject.github.fullName} (${activeProject.github.branch})`
+                }
               >
                 {saving ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : pendingChanges.total === 0 ? (
+                  <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
                 ) : (
-                  <Save className="w-3.5 h-3.5" />
+                  <CloudUpload className="w-3.5 h-3.5" />
                 )}
-                <span>{saving ? 'Pushing...' : 'Save'}</span>
+                <span>
+                  {saving ? 'Syncing...' : pendingChanges.total === 0 ? 'Synced' : 'Save & Push'}
+                </span>
                 {pendingChanges.total > 0 && !saving && (
                   <span className="font-mono tabular-nums">{pendingChanges.total}</span>
                 )}

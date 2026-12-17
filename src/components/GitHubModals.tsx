@@ -10,6 +10,7 @@ import {
   KeyRound,
   Eye,
   EyeOff,
+  Plus,
 } from 'lucide-react';
 import { GitHubRepoSummary } from '../types/ide';
 
@@ -71,6 +72,9 @@ export const GitHubModals: React.FC<GitHubModalsProps> = ({
   const [expandedRepoKey, setExpandedRepoKey] = useState<string | null>(null);
   const [repoBranches, setRepoBranches] = useState<Record<string, string[]>>({});
   const [loadingBranchesFor, setLoadingBranchesFor] = useState<string | null>(null);
+  const [newBranchName, setNewBranchName] = useState('');
+  const [newBranchSource, setNewBranchSource] = useState('');
+  const [creatingBranchFor, setCreatingBranchFor] = useState<string | null>(null);
   const [importingRepoFullName, setImportingRepoFullName] = useState<string | null>(null);
 
   useEffect(() => {
@@ -148,20 +152,31 @@ export const GitHubModals: React.FC<GitHubModalsProps> = ({
     }
   };
 
-  const handleLoadBranches = async (owner: string, repo: string) => {
-    const key = `${owner}/${repo}`;
+  const handleLoadBranches = async (repo: GitHubRepoSummary) => {
+    const key = repo.fullName;
     if (expandedRepoKey === key) {
       setExpandedRepoKey(null);
       return;
     }
     setExpandedRepoKey(key);
-    if (repoBranches[key]) return;
-
-    setLoadingBranchesFor(key);
+    setNewBranchName('');
     setActionError(null);
+
+    const cached = repoBranches[key];
+    if (cached) {
+      const preferred =
+        cached.includes(repo.defaultBranch)
+          ? repo.defaultBranch
+          : cached[0] || repo.defaultBranch;
+      setNewBranchSource(preferred);
+      return;
+    }
+
+    setNewBranchSource(repo.defaultBranch);
+    setLoadingBranchesFor(key);
     try {
       const res = await fetch(
-        `/api/github/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/branches`,
+        `/api/github/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/branches`,
         { headers: getAuthHeaders() }
       );
       const data = (await res.json()) as {
@@ -169,14 +184,83 @@ export const GitHubModals: React.FC<GitHubModalsProps> = ({
         error?: string;
       };
       if (!res.ok) throw new Error(data.error || 'Failed to load branches');
+      const names = (data.branches || []).map((b) => b.name);
       setRepoBranches((prev) => ({
         ...prev,
-        [key]: (data.branches || []).map((b) => b.name),
+        [key]: names,
       }));
+      const preferred = names.includes(repo.defaultBranch)
+        ? repo.defaultBranch
+        : names[0] || repo.defaultBranch;
+      setNewBranchSource(preferred);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Failed to load branches');
     } finally {
       setLoadingBranchesFor(null);
+    }
+  };
+
+  const handleCreateBranchAndImport = async (
+    e: React.FormEvent,
+    repo: GitHubRepoSummary,
+    branches: string[]
+  ) => {
+    e.preventDefault();
+    const trimmedNew = newBranchName.trim();
+    if (!trimmedNew) {
+      setActionError('Enter a name for the new branch.');
+      return;
+    }
+
+    // If only one branch exists, always clone that branch (e.g. main); otherwise clone the chosen branch
+    const resolvedSource =
+      branches.length <= 1
+        ? branches[0] || repo.defaultBranch
+        : newBranchSource || repo.defaultBranch;
+
+    const key = repo.fullName;
+    setCreatingBranchFor(key);
+    setActionError(null);
+    try {
+      const res = await fetch(
+        `/api/github/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/branches`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...getAuthHeaders(),
+          },
+          body: JSON.stringify({
+            newBranch: trimmedNew,
+            sourceBranch: resolvedSource,
+          }),
+        }
+      );
+      const data = (await res.json()) as {
+        ok?: boolean;
+        branch?: string;
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to create branch');
+      }
+
+      const createdBranch = data.branch || trimmedNew;
+      setRepoBranches((prev) => {
+        const existing = prev[key] || [];
+        return {
+          ...prev,
+          [key]: existing.includes(createdBranch) ? existing : [...existing, createdBranch],
+        };
+      });
+      setNewBranchName('');
+
+      // Import the newly created branch into the IDE right away
+      await handleSelectRepo(repo.owner, repo.name, createdBranch);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to create branch');
+    } finally {
+      setCreatingBranchFor(null);
     }
   };
 
@@ -459,16 +543,19 @@ export const GitHubModals: React.FC<GitHubModalsProps> = ({
             ) : (
               filteredRepos.map((repo) => {
                 const isImporting = importingRepoFullName === repo.fullName;
+                const isCreatingBranch = creatingBranchFor === repo.fullName;
+                const isBusy = Boolean(importingRepoFullName || creatingBranchFor);
                 const isExpanded = expandedRepoKey === repo.fullName;
                 const branches = repoBranches[repo.fullName] || [];
                 const isLoadingBranches = loadingBranchesFor === repo.fullName;
+                const singleBranchName = branches[0] || repo.defaultBranch;
                 return (
                   <div key={repo.id} className="bg-white dark:bg-slate-900">
                     <div className="px-3.5 py-3 hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors flex items-center justify-between gap-2">
                       <button
                         type="button"
-                        disabled={Boolean(importingRepoFullName)}
-                        onClick={() => void handleSelectRepo(repo.owner, repo.name, repo.defaultBranch)}
+                        disabled={isBusy}
+                        onClick={() => void handleLoadBranches(repo)}
                         className="min-w-0 flex-1 text-left space-y-0.5"
                       >
                         <div className="flex items-center gap-2 text-sm font-medium text-slate-900 dark:text-slate-100">
@@ -497,10 +584,14 @@ export const GitHubModals: React.FC<GitHubModalsProps> = ({
 
                       <button
                         type="button"
-                        disabled={Boolean(importingRepoFullName)}
-                        onClick={() => void handleLoadBranches(repo.owner, repo.name)}
-                        className="px-2 py-1 rounded-md border border-slate-200 dark:border-slate-700 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1 whitespace-nowrap shrink-0"
-                        title="Choose another branch to import"
+                        disabled={isBusy}
+                        onClick={() => void handleLoadBranches(repo)}
+                        className={`px-2 py-1 rounded-md border text-[11px] font-medium inline-flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors ${
+                          isExpanded
+                            ? 'border-blue-500 bg-blue-50 text-blue-700 dark:bg-blue-500/15 dark:text-blue-300'
+                            : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                        }`}
+                        title="Select or create a branch for this repository"
                       >
                         <GitBranch className="w-3 h-3" />
                         <span>Branches</span>
@@ -508,10 +599,11 @@ export const GitHubModals: React.FC<GitHubModalsProps> = ({
 
                       <button
                         type="button"
-                        disabled={Boolean(importingRepoFullName)}
+                        disabled={isBusy}
                         onClick={() => void handleSelectRepo(repo.owner, repo.name, repo.defaultBranch)}
                         className="p-1.5 rounded-md text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 shrink-0"
-                        aria-label={`Import ${repo.fullName}`}
+                        aria-label={`Quick import ${repo.fullName} (${repo.defaultBranch})`}
+                        title={`Quick import ${repo.defaultBranch}`}
                       >
                         {isImporting ? (
                           <Loader2 className="w-4 h-4 animate-spin text-blue-600" />
@@ -522,29 +614,103 @@ export const GitHubModals: React.FC<GitHubModalsProps> = ({
                     </div>
 
                     {isExpanded && (
-                      <div className="px-3.5 pb-3 pt-1 bg-slate-50/70 dark:bg-slate-950/60 border-t border-slate-100 dark:border-slate-800">
+                      <div className="px-3.5 pb-3.5 pt-2.5 bg-slate-50/80 dark:bg-slate-950/60 border-t border-slate-100 dark:border-slate-800 space-y-3">
                         {isLoadingBranches ? (
                           <div className="py-1.5 flex items-center gap-1.5 text-xs text-slate-500">
                             <Loader2 className="w-3.5 h-3.5 animate-spin" />
                             <span>Loading branches...</span>
                           </div>
-                        ) : branches.length === 0 ? (
-                          <p className="text-xs text-slate-500 py-1">No branches found.</p>
                         ) : (
-                          <div className="flex flex-wrap gap-1.5 pt-1">
-                            {branches.map((branchName) => (
-                              <button
-                                key={branchName}
-                                type="button"
-                                disabled={Boolean(importingRepoFullName)}
-                                onClick={() => void handleSelectRepo(repo.owner, repo.name, branchName)}
-                                className="px-2.5 py-1 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:border-blue-500 hover:text-blue-600 dark:hover:text-blue-400 text-xs font-mono text-slate-700 dark:text-slate-200 inline-flex items-center gap-1 transition-colors"
+                          <>
+                            <div className="space-y-1.5">
+                              <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                                Import existing branch
+                              </div>
+                              {branches.length === 0 ? (
+                                <p className="text-xs text-slate-500">
+                                  No branches found (repository may be empty).
+                                </p>
+                              ) : (
+                                <div className="flex flex-wrap gap-1.5">
+                                  {branches.map((branchName) => (
+                                    <button
+                                      key={branchName}
+                                      type="button"
+                                      disabled={isBusy}
+                                      onClick={() =>
+                                        void handleSelectRepo(repo.owner, repo.name, branchName)
+                                      }
+                                      className="px-2.5 py-1 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:border-blue-500 hover:text-blue-600 dark:hover:text-blue-400 text-xs font-mono text-slate-700 dark:text-slate-200 inline-flex items-center gap-1 transition-colors disabled:opacity-50"
+                                    >
+                                      <GitBranch className="w-3 h-3" />
+                                      <span>{branchName}</span>
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+
+                            {branches.length > 0 && (
+                              <form
+                                onSubmit={(e) => void handleCreateBranchAndImport(e, repo, branches)}
+                                className="pt-2.5 border-t border-slate-200/80 dark:border-slate-800 space-y-2"
                               >
-                                <GitBranch className="w-3 h-3" />
-                                <span>{branchName}</span>
-                              </button>
-                            ))}
-                          </div>
+                                <div className="flex items-center justify-between gap-2 text-[11px]">
+                                  <span className="font-medium text-slate-700 dark:text-slate-200">
+                                    Create new branch &amp; import
+                                  </span>
+                                  {branches.length === 1 && (
+                                    <span className="text-slate-500 dark:text-slate-400 font-mono">
+                                      Clones {singleBranchName}
+                                    </span>
+                                  )}
+                                </div>
+
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <input
+                                    type="text"
+                                    value={newBranchName}
+                                    onChange={(e) => setNewBranchName(e.target.value)}
+                                    placeholder="feature/new-branch"
+                                    disabled={isBusy}
+                                    className="flex-1 min-w-[140px] px-2.5 py-1.5 font-mono text-xs rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                                  />
+
+                                  {branches.length > 1 && (
+                                    <select
+                                      aria-label="Source branch to clone"
+                                      value={newBranchSource || repo.defaultBranch}
+                                      onChange={(e) => setNewBranchSource(e.target.value)}
+                                      disabled={isBusy}
+                                      className="max-w-[160px] px-2 py-1.5 font-mono text-xs rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                                      title="Choose branch to clone from"
+                                    >
+                                      {branches.map((b) => (
+                                        <option key={b} value={b}>
+                                          from: {b}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  )}
+
+                                  <button
+                                    type="submit"
+                                    disabled={isBusy || !newBranchName.trim()}
+                                    className="min-h-[32px] px-3 rounded-md bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                                  >
+                                    {isCreatingBranch ? (
+                                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                    ) : (
+                                      <Plus className="w-3.5 h-3.5" />
+                                    )}
+                                    <span>
+                                      {isCreatingBranch ? 'Creating...' : 'Create & Import'}
+                                    </span>
+                                  </button>
+                                </div>
+                              </form>
+                            )}
+                          </>
                         )}
                       </div>
                     )}
