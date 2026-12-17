@@ -7,42 +7,58 @@ import {
   Loader2,
   ArrowRight,
   GitBranch,
-  Copy,
-  Check,
+  KeyRound,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
 import { GitHubRepoSummary } from '../types/ide';
 
-export type GitHubModalMode = 'none' | 'create' | 'import' | 'setup';
+export type GitHubModalMode = 'none' | 'token' | 'create' | 'import';
+export type StarterTemplateKind = 'react-vite' | 'node' | 'web' | 'python' | 'blank';
 
 interface GitHubModalsProps {
   mode: GitHubModalMode;
-  configured?: boolean;
-  redirectUri?: string | null;
+  connecting?: boolean;
+  authError?: string | null;
+  getAuthHeaders: () => Record<string, string>;
   onClose: () => void;
+  onConnectToken: (token: string) => Promise<boolean>;
   onCreateRepo: (params: {
     name: string;
     description: string;
     isPrivate: boolean;
-    starterTemplate: 'web' | 'blank';
+    starterTemplate: StarterTemplateKind;
   }) => Promise<void>;
   onImportRepo: (owner: string, repo: string, branch?: string) => Promise<void>;
-  onOpenScratchpad?: () => void;
 }
+
+const TEMPLATE_OPTIONS: Array<{ id: StarterTemplateKind; label: string }> = [
+  { id: 'react-vite', label: 'React / Vite' },
+  { id: 'node', label: 'Node.js' },
+  { id: 'web', label: 'Web' },
+  { id: 'python', label: 'Python' },
+  { id: 'blank', label: 'Blank' },
+];
 
 export const GitHubModals: React.FC<GitHubModalsProps> = ({
   mode,
-  configured = true,
-  redirectUri,
+  connecting = false,
+  authError,
+  getAuthHeaders,
   onClose,
+  onConnectToken,
   onCreateRepo,
   onImportRepo,
-  onOpenScratchpad,
 }) => {
+  // PAT modal state
+  const [patInput, setPatInput] = useState('');
+  const [showPat, setShowPat] = useState(false);
+
   // Create Repo form state
   const [newName, setNewName] = useState('');
   const [newDesc, setNewDesc] = useState('');
   const [isPrivate, setIsPrivate] = useState(false);
-  const [starterTemplate, setStarterTemplate] = useState<'web' | 'blank'>('web');
+  const [starterTemplate, setStarterTemplate] = useState<StarterTemplateKind>('react-vite');
   const [submitting, setSubmitting] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
@@ -52,14 +68,17 @@ export const GitHubModals: React.FC<GitHubModalsProps> = ({
   const [repoSearch, setRepoSearch] = useState('');
   const [manualRepoInput, setManualRepoInput] = useState('');
   const [importingRepoFullName, setImportingRepoFullName] = useState<string | null>(null);
-  const [copiedCallback, setCopiedCallback] = useState(false);
 
   useEffect(() => {
     setActionError(null);
-    setCopiedCallback(false);
+    if (mode === 'token') {
+      setShowPat(false);
+    }
     if (mode === 'import') {
       setLoadingRepos(true);
-      fetch('/api/github/repos', { credentials: 'include' })
+      fetch('/api/github/repos', {
+        headers: getAuthHeaders(),
+      })
         .then(async (res) => {
           const data = (await res.json()) as { repos?: GitHubRepoSummary[]; error?: string };
           if (!res.ok) throw new Error(data.error || 'Failed to load repositories');
@@ -72,9 +91,18 @@ export const GitHubModals: React.FC<GitHubModalsProps> = ({
           setLoadingRepos(false);
         });
     }
-  }, [mode]);
+  }, [mode, getAuthHeaders]);
 
   if (mode === 'none') return null;
+
+  const handlePatSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const ok = await onConnectToken(patInput);
+    if (ok) {
+      setPatInput('');
+      setShowPat(false);
+    }
+  };
 
   const handleCreateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -139,22 +167,87 @@ export const GitHubModals: React.FC<GitHubModalsProps> = ({
     );
   });
 
-  const callbackUrl =
-    redirectUri ||
-    (typeof window !== 'undefined' ? `${window.location.origin}/auth/callback` : '/auth/callback');
-
-  const handleCopyCallback = async () => {
-    try {
-      await navigator.clipboard.writeText(callbackUrl);
-      setCopiedCallback(true);
-      window.setTimeout(() => setCopiedCallback(false), 2000);
-    } catch {
-      // Ignore clipboard failure
-    }
-  };
-
   return (
     <div className="fixed inset-0 z-50 bg-slate-950/50 flex items-center justify-center p-4">
+      {mode === 'token' && (
+        <div className="w-full max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-xl">
+          <div className="flex items-center justify-between mb-4">
+            <div className="flex items-center gap-2">
+              <KeyRound className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+              <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                Connect with GitHub PAT
+              </h2>
+            </div>
+            <button
+              type="button"
+              onClick={onClose}
+              className="p-1.5 rounded-md text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+              aria-label="Close"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-300 mb-4">
+            Paste a GitHub Personal Access Token (classic <code className="font-mono">repo</code>{' '}
+            scope or fine-grained token with Contents access). Your token is kept only in browser
+            memory for this tab session and cleared when you disconnect or refresh.
+          </p>
+
+          <form onSubmit={handlePatSubmit} className="space-y-4">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                Personal Access Token
+              </label>
+              <div className="relative">
+                <input
+                  type={showPat ? 'text' : 'password'}
+                  value={patInput}
+                  onChange={(e) => setPatInput(e.target.value)}
+                  placeholder="ghp_... or github_pat_..."
+                  autoFocus
+                  autoComplete="off"
+                  spellCheck={false}
+                  className="w-full pl-3 pr-10 py-2 font-mono text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPat((prev) => !prev)}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                  aria-label={showPat ? 'Hide token' : 'Show token'}
+                >
+                  {showPat ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
+            </div>
+
+            {authError && (
+              <p role="alert" className="text-xs text-red-600 dark:text-red-400">
+                {authError}
+              </p>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={onClose}
+                className="min-h-[40px] px-4 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={connecting || !patInput.trim()}
+                className="min-h-[40px] px-4 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+              >
+                {connecting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>{connecting ? 'Verifying...' : 'Connect'}</span>
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
       {mode === 'create' && (
         <div className="w-full max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-xl">
           <div className="flex items-center justify-between mb-4">
@@ -180,7 +273,7 @@ export const GitHubModals: React.FC<GitHubModalsProps> = ({
                 type="text"
                 value={newName}
                 onChange={(e) => setNewName(e.target.value)}
-                placeholder="my-ipad-project"
+                placeholder="my-react-vite-app"
                 autoFocus
                 className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
               />
@@ -199,65 +292,55 @@ export const GitHubModals: React.FC<GitHubModalsProps> = ({
               />
             </div>
 
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                  Visibility
-                </span>
-                <div className="flex p-1 rounded-lg bg-slate-100 dark:bg-slate-800">
-                  <button
-                    type="button"
-                    onClick={() => setIsPrivate(false)}
-                    className={`flex-1 py-1.5 text-xs font-medium rounded-md transition-colors ${
-                      !isPrivate
-                        ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 shadow-xs'
-                        : 'text-slate-500 dark:text-slate-400'
-                    }`}
-                  >
-                    Public
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setIsPrivate(true)}
-                    className={`flex-1 py-1.5 text-xs font-medium rounded-md transition-colors ${
-                      isPrivate
-                        ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 shadow-xs'
-                        : 'text-slate-500 dark:text-slate-400'
-                    }`}
-                  >
-                    Private
-                  </button>
-                </div>
+            <div>
+              <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                Visibility
+              </span>
+              <div className="flex p-1 rounded-lg bg-slate-100 dark:bg-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setIsPrivate(false)}
+                  className={`flex-1 py-1.5 text-xs font-medium rounded-md transition-colors ${
+                    !isPrivate
+                      ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 shadow-xs'
+                      : 'text-slate-500 dark:text-slate-400'
+                  }`}
+                >
+                  Public
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIsPrivate(true)}
+                  className={`flex-1 py-1.5 text-xs font-medium rounded-md transition-colors ${
+                    isPrivate
+                      ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 shadow-xs'
+                      : 'text-slate-500 dark:text-slate-400'
+                  }`}
+                >
+                  Private
+                </button>
               </div>
+            </div>
 
-              <div>
-                <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                  Starter Files
-                </span>
-                <div className="flex p-1 rounded-lg bg-slate-100 dark:bg-slate-800">
+            <div>
+              <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                Starter Template
+              </span>
+              <div className="grid grid-cols-3 gap-1.5">
+                {TEMPLATE_OPTIONS.map((tpl) => (
                   <button
+                    key={tpl.id}
                     type="button"
-                    onClick={() => setStarterTemplate('web')}
-                    className={`flex-1 py-1.5 text-xs font-medium rounded-md transition-colors ${
-                      starterTemplate === 'web'
-                        ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 shadow-xs'
-                        : 'text-slate-500 dark:text-slate-400'
+                    onClick={() => setStarterTemplate(tpl.id)}
+                    className={`py-2 px-2 text-xs font-medium rounded-lg border transition-colors ${
+                      starterTemplate === tpl.id
+                        ? 'border-blue-600 bg-blue-50 dark:bg-blue-500/15 text-blue-700 dark:text-blue-300'
+                        : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
                     }`}
                   >
-                    Web App
+                    {tpl.label}
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => setStarterTemplate('blank')}
-                    className={`flex-1 py-1.5 text-xs font-medium rounded-md transition-colors ${
-                      starterTemplate === 'blank'
-                        ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 shadow-xs'
-                        : 'text-slate-500 dark:text-slate-400'
-                    }`}
-                  >
-                    README
-                  </button>
-                </div>
+                ))}
               </div>
             </div>
 
@@ -397,86 +480,6 @@ export const GitHubModals: React.FC<GitHubModalsProps> = ({
               {actionError}
             </p>
           )}
-        </div>
-      )}
-
-      {mode === 'setup' && (
-        <div className="w-full max-w-lg rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-xl space-y-4">
-          <div className="flex items-center justify-between">
-            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-              {configured ? 'GitHub OAuth Callback URL' : 'GitHub OAuth Setup Required'}
-            </h2>
-            <button
-              type="button"
-              onClick={onClose}
-              className="p-1.5 rounded-md text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
-              aria-label="Close"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          </div>
-
-          <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-300">
-            {configured
-              ? 'Ensure your GitHub OAuth App Authorization callback URL matches this exact URL (no trailing slash). Standard GitHub OAuth Apps allow only one callback URL at a time; use a GitHub App if you need both Development and Shared URLs registered simultaneously.'
-              : 'Register a GitHub OAuth App (or GitHub App) with this exact callback URL, then add GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET in Settings > Secrets.'}
-          </p>
-
-          <div className="space-y-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3 text-xs">
-            <div>
-              <div className="flex items-center justify-between mb-1">
-                <span className="text-slate-500 dark:text-slate-400">Active Callback URL</span>
-                <button
-                  type="button"
-                  onClick={() => void handleCopyCallback()}
-                  className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400 hover:underline font-medium"
-                >
-                  {copiedCallback ? (
-                    <>
-                      <Check className="w-3 h-3" />
-                      <span>Copied</span>
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="w-3 h-3" />
-                      <span>Copy</span>
-                    </>
-                  )}
-                </button>
-              </div>
-              <code className="block font-mono text-slate-900 dark:text-slate-100 break-all">
-                {callbackUrl}
-              </code>
-            </div>
-            <div>
-              <div className="text-slate-500 dark:text-slate-400 mb-0.5">Required Secrets</div>
-              <code className="font-mono text-slate-900 dark:text-slate-100">
-                GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET
-              </code>
-            </div>
-          </div>
-
-          <div className="flex items-center justify-end gap-2">
-            {onOpenScratchpad && (
-              <button
-                type="button"
-                onClick={() => {
-                  onClose();
-                  onOpenScratchpad();
-                }}
-                className="min-h-[38px] px-3.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
-              >
-                Open Local Scratchpad
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={onClose}
-              className="min-h-[38px] px-4 rounded-lg bg-blue-600 text-white text-xs font-semibold hover:bg-blue-700"
-            >
-              Done
-            </button>
-          </div>
         </div>
       )}
     </div>

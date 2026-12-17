@@ -1,14 +1,15 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   PanelLeft,
   Play,
+  Square,
   Moon,
   Sun,
   Columns2,
   Code2,
   Eye,
   Save,
-  Github,
+  KeyRound,
   LogOut,
   X,
   Loader2,
@@ -22,15 +23,39 @@ import {
   ViewMode,
   inferLanguage,
 } from './types/ide';
-import { createLocalScratchpadProject, createStarterWebTemplateFiles } from './data/templates';
+import {
+  createLocalScratchpadProject,
+  createNodeScratchpadProject,
+  createPythonScratchpadProject,
+  createReactViteScratchpadProject,
+  createStarterNodeTemplateFiles,
+  createStarterPythonTemplateFiles,
+  createStarterReactViteTemplateFiles,
+  createStarterWebTemplateFiles,
+} from './data/templates';
 import { FileSidebar } from './components/FileSidebar';
 import { CodeEditor } from './components/CodeEditor';
-import { PreviewConsole } from './components/PreviewConsole';
+import { PreviewConsole, RunnerMode } from './components/PreviewConsole';
 import { WelcomeScreen } from './components/WelcomeScreen';
-import { GitHubModalMode, GitHubModals } from './components/GitHubModals';
-import { AuthIntent, useGitHubOAuth } from './hooks/useGitHubOAuth';
+import {
+  GitHubModalMode,
+  GitHubModals,
+  StarterTemplateKind,
+} from './components/GitHubModals';
+import { AuthIntent, useGitHubPat } from './hooks/useGitHubPat';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
+import {
+  PythonOutputEntry,
+  PythonRuntimeStatus,
+  pythonRunner,
+} from './utils/pythonRunner';
+import {
+  BuildOutputSummary,
+  TerminalEntry,
+  createWorkspaceSessionId,
+  terminalClient,
+} from './utils/terminalClient';
 
 const STORAGE_THEME_KEY = 'ipad-ide:theme:v1';
 
@@ -49,6 +74,14 @@ function formatTime(): string {
   return now.toTimeString().slice(0, 8);
 }
 
+function makeTerminalEntry(kind: TerminalEntry['kind'], text: string): TerminalEntry {
+  return {
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    kind,
+    text,
+  };
+}
+
 export function App() {
   const [activeProject, setActiveProject] = useState<IdeProject | null>(null);
   const [theme, setTheme] = useState<ThemeMode>(loadInitialTheme);
@@ -60,8 +93,27 @@ export function App() {
   );
   const [runNonce, setRunNonce] = useState(1);
   const [consoleEntries, setConsoleEntries] = useState<ConsoleEntry[]>([]);
+  const [runnerMode, setRunnerMode] = useState<RunnerMode>('web');
+  const [useProductionPreview, setUseProductionPreview] = useState(false);
+
+  // Node.js Workspace & Terminal state
+  const [workspaceSessionId, setWorkspaceSessionId] = useState<string>(() =>
+    createWorkspaceSessionId()
+  );
+  const [terminalEntries, setTerminalEntries] = useState<TerminalEntry[]>([]);
+  const [terminalRunning, setTerminalRunning] = useState(false);
+  const [buildOutput, setBuildOutput] = useState<BuildOutputSummary | null>(null);
+
+  // In-browser Python (Pyodide) state
+  const [pythonEntryFile, setPythonEntryFile] = useState<string>('main.py');
+  const [pythonStatus, setPythonStatus] = useState<PythonRuntimeStatus>('idle');
+  const [pythonStatusMessage, setPythonStatusMessage] = useState<string>('');
+  const [pythonOutputEntries, setPythonOutputEntries] = useState<PythonOutputEntry[]>([]);
+  const [pythonStdin, setPythonStdin] = useState<string>('');
+  const [pythonLastDurationMs, setPythonLastDurationMs] = useState<number | null>(null);
 
   const [githubModalMode, setGithubModalMode] = useState<GitHubModalMode>('none');
+  const pendingAuthIntentRef = useRef<AuthIntent>(null);
 
   // Save (Commit & Push) modal state
   const [saveModalOpen, setSaveModalOpen] = useState(false);
@@ -81,26 +133,40 @@ export function App() {
       setGithubModalMode('create');
     } else if (intent === 'import') {
       setGithubModalMode('import');
+    } else {
+      setGithubModalMode('none');
     }
   }, []);
 
   const {
     connected,
-    configured,
-    redirectUri,
     user,
     connecting,
     authError,
-    connectGitHub,
+    setAuthError,
+    getAuthHeaders,
+    connectWithToken,
     disconnectGitHub,
-  } = useGitHubOAuth(handlePostConnectIntent);
+  } = useGitHubPat(handlePostConnectIntent);
 
-  const requestGitHubAction = async (intent: AuthIntent) => {
+  const resetWorkspaceSession = useCallback(() => {
+    setWorkspaceSessionId((prev) => {
+      void fetch(`/api/workspace/${encodeURIComponent(prev)}`, { method: 'DELETE' }).catch(
+        () => {}
+      );
+      return createWorkspaceSessionId();
+    });
+    setTerminalEntries([]);
+    setTerminalRunning(false);
+    setBuildOutput(null);
+    setUseProductionPreview(false);
+  }, []);
+
+  const requestGitHubAction = (intent: AuthIntent) => {
     if (!connected) {
-      const outcome = await connectGitHub(intent);
-      if (outcome === 'needs_setup') {
-        setGithubModalMode('setup');
-      }
+      pendingAuthIntentRef.current = intent;
+      setAuthError(null);
+      setGithubModalMode('token');
       return;
     }
     if (intent === 'create') {
@@ -108,6 +174,18 @@ export function App() {
     } else if (intent === 'import') {
       setGithubModalMode('import');
     }
+  };
+
+  const handleConnectToken = async (rawToken: string): Promise<boolean> => {
+    const intent = pendingAuthIntentRef.current;
+    const ok = await connectWithToken(rawToken, intent);
+    if (ok) {
+      pendingAuthIntentRef.current = null;
+      if (!intent) {
+        setGithubModalMode('none');
+      }
+    }
+    return ok;
   };
 
   // Sync theme class on <html> and browser theme-color meta tag
@@ -146,13 +224,24 @@ export function App() {
     return () => window.removeEventListener('message', handleMessage);
   }, []);
 
-  const handleRun = useCallback(() => {
-    setConsoleEntries([]);
-    setRunNonce((n) => n + 1);
-    if (viewMode === 'editor') {
-      setViewMode('split');
-    }
-  }, [viewMode]);
+  // Wire Pyodide Web Worker callbacks and clean up on unmount
+  useEffect(() => {
+    pythonRunner.setCallbacks({
+      onStatus: (status, message) => {
+        setPythonStatus(status);
+        setPythonStatusMessage(message);
+      },
+      onOutput: (entry) => {
+        setPythonOutputEntries((prev) => [...prev.slice(-299), entry]);
+      },
+      onDone: (_ok, durationMs) => {
+        setPythonLastDurationMs(durationMs);
+      },
+    });
+    return () => {
+      pythonRunner.terminate();
+    };
+  }, []);
 
   const activeFile = useMemo(() => {
     if (!activeProject) return undefined;
@@ -161,6 +250,195 @@ export function App() {
       activeProject.files[0]
     );
   }, [activeProject]);
+
+  // Keep pythonEntryFile synced to a valid .py file in the active project
+  useEffect(() => {
+    if (!activeProject) return;
+    const pyFiles = activeProject.files.filter(
+      (f) => f.language === 'python' || f.name.toLowerCase().endsWith('.py')
+    );
+    if (pyFiles.length === 0) return;
+
+    const currentValid = pyFiles.some((f) => f.name === pythonEntryFile);
+    if (!currentValid) {
+      const preferred =
+        pyFiles.find((f) => f.name === 'main.py') ??
+        pyFiles.find((f) => f.name === 'app.py') ??
+        pyFiles[0];
+      setPythonEntryFile(preferred.name);
+    }
+  }, [activeProject, pythonEntryFile]);
+
+  const handleRunTerminalCommand = useCallback(
+    (command: string) => {
+      if (!activeProject || terminalRunning) return;
+      const trimmed = command.trim();
+      if (!trimmed) return;
+
+      setRunnerMode('terminal');
+      if (viewMode === 'editor') {
+        setViewMode('split');
+      }
+      setTerminalRunning(true);
+      setTerminalEntries((prev) => [
+        ...prev.slice(-299),
+        makeTerminalEntry('cmd', `$ ${trimmed}`),
+      ]);
+
+      void terminalClient.exec(workspaceSessionId, trimmed, activeProject.files, {
+        onChunk: (stream, text) => {
+          setTerminalEntries((prev) => [
+            ...prev.slice(-299),
+            makeTerminalEntry(stream, text),
+          ]);
+        },
+        onExit: ({ exitCode, buildOutput: nextBuild, files: diskFiles }) => {
+          setTerminalRunning(false);
+          setBuildOutput(nextBuild);
+          if (nextBuild.exists) {
+            setRunNonce((n) => n + 1);
+          }
+
+          // Merge any files created or modified by terminal commands (e.g. npm install updating package.json, touch, etc.)
+          if (diskFiles.length > 0) {
+            setActiveProject((prev) => {
+              if (!prev) return prev;
+              const now = Date.now();
+              const byName = new Map(prev.files.map((f) => [f.name, f]));
+              let changed = false;
+
+              const updatedFiles = prev.files.map((f) => {
+                const onDisk = diskFiles.find((d) => d.name === f.name);
+                if (onDisk && f.loaded && onDisk.content !== f.content) {
+                  changed = true;
+                  return { ...f, content: onDisk.content, updatedAt: now };
+                }
+                return f;
+              });
+
+              for (const d of diskFiles) {
+                if (!byName.has(d.name)) {
+                  changed = true;
+                  updatedFiles.push({
+                    id: `f-term-${now}-${Math.random().toString(36).slice(2, 6)}`,
+                    name: d.name,
+                    language: inferLanguage(d.name),
+                    content: d.content,
+                    loaded: true,
+                    isNew: true,
+                    updatedAt: now,
+                  });
+                }
+              }
+
+              return changed ? { ...prev, files: updatedFiles, updatedAt: now } : prev;
+            });
+          }
+
+          if (exitCode === 0 && nextBuild.exists) {
+            setTerminalEntries((prev) => [
+              ...prev.slice(-299),
+              makeTerminalEntry(
+                'info',
+                `Build ready in ${nextBuild.outputDir}/ (${nextBuild.totalFiles} files). Use "Preview Build" or "Download ${nextBuild.outputDir}.zip" below.`
+              ),
+            ]);
+          } else if (exitCode !== 0) {
+            setTerminalEntries((prev) => [
+              ...prev.slice(-299),
+              makeTerminalEntry('stderr', `Exited with code ${exitCode}`),
+            ]);
+          }
+        },
+        onError: (msg) => {
+          setTerminalRunning(false);
+          setTerminalEntries((prev) => [
+            ...prev.slice(-299),
+            makeTerminalEntry('stderr', msg),
+          ]);
+        },
+      });
+    },
+    [activeProject, terminalRunning, viewMode, workspaceSessionId]
+  );
+
+  const handleStopTerminalCommand = useCallback(() => {
+    void terminalClient.kill(workspaceSessionId);
+  }, [workspaceSessionId]);
+
+  const handleRunPython = useCallback(() => {
+    if (!activeProject) return;
+    const pyFiles = activeProject.files.filter(
+      (f) => f.language === 'python' || f.name.toLowerCase().endsWith('.py')
+    );
+    const resolvedEntry =
+      pyFiles.find((f) => f.name === pythonEntryFile)?.name ??
+      (activeFile && (activeFile.language === 'python' || activeFile.name.endsWith('.py'))
+        ? activeFile.name
+        : undefined) ??
+      pyFiles.find((f) => f.name === 'main.py')?.name ??
+      pyFiles.find((f) => f.name === 'app.py')?.name ??
+      pyFiles[0]?.name ??
+      'main.py';
+
+    setRunnerMode('python');
+    setPythonEntryFile(resolvedEntry);
+    setPythonOutputEntries([]);
+    setPythonLastDurationMs(null);
+    if (viewMode === 'editor') {
+      setViewMode('split');
+    }
+    pythonRunner.runProject(activeProject.files, resolvedEntry, pythonStdin);
+  }, [activeProject, activeFile, pythonEntryFile, pythonStdin, viewMode]);
+
+  const handleStopPython = useCallback(() => {
+    pythonRunner.stop();
+  }, []);
+
+  const handleEvalPythonRepl = useCallback((code: string) => {
+    setRunnerMode('python');
+    pythonRunner.evalRepl(code);
+  }, []);
+
+  const handleInstallPythonPackage = useCallback((pkg: string) => {
+    setRunnerMode('python');
+    pythonRunner.installPackage(pkg);
+  }, []);
+
+  const handleRun = useCallback(() => {
+    if (runnerMode === 'python') {
+      handleRunPython();
+      return;
+    }
+    if (runnerMode === 'terminal' && activeProject) {
+      const pkgFile = activeProject.files.find((f) => f.name === 'package.json' && f.loaded);
+      if (pkgFile) {
+        try {
+          const parsed = JSON.parse(pkgFile.content) as { scripts?: Record<string, string> };
+          if (parsed.scripts?.['build']) {
+            handleRunTerminalCommand('npm run build');
+            return;
+          }
+          if (parsed.scripts?.['start']) {
+            handleRunTerminalCommand('npm start');
+            return;
+          }
+        } catch {
+          // fallback below
+        }
+      }
+      const entryJs =
+        activeProject.files.find((f) => f.name === 'index.js' || f.name === 'index.mjs') ??
+        activeProject.files.find((f) => f.name.endsWith('.js') || f.name.endsWith('.mjs'));
+      handleRunTerminalCommand(entryJs ? `node ${entryJs.name}` : 'ls');
+      return;
+    }
+    setConsoleEntries([]);
+    setRunNonce((n) => n + 1);
+    if (viewMode === 'editor') {
+      setViewMode('split');
+    }
+  }, [runnerMode, handleRunPython, activeProject, handleRunTerminalCommand, viewMode]);
 
   const openFiles = useMemo(() => {
     if (!activeProject) return [];
@@ -189,7 +467,7 @@ export function App() {
     };
   }, [activeProject]);
 
-  // Global Cmd/Ctrl+Enter to run preview, Cmd/Ctrl+S to open Save & Push (or Run in scratchpad)
+  // Global Cmd/Ctrl+Enter to run, Cmd/Ctrl+S to open Save & Push (or Run in local workspace)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!activeProject) return;
@@ -214,7 +492,7 @@ export function App() {
     async (owner: string, repo: string, branch: string, filePath: string): Promise<string> => {
       const res = await fetch(
         `/api/github/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/file?path=${encodeURIComponent(filePath)}&ref=${encodeURIComponent(branch)}`,
-        { credentials: 'include' }
+        { headers: getAuthHeaders() }
       );
       if (!res.ok) {
         throw new Error(`Failed to fetch ${filePath}`);
@@ -222,7 +500,7 @@ export function App() {
       const data = (await res.json()) as { content: string };
       return data.content;
     },
-    []
+    [getAuthHeaders]
   );
 
   // Lazy-load active file content if not yet fetched from GitHub
@@ -270,7 +548,7 @@ export function App() {
     const query = branch ? `?branch=${encodeURIComponent(branch)}` : '';
     const treeRes = await fetch(
       `/api/github/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/tree${query}`,
-      { credentials: 'include' }
+      { headers: getAuthHeaders() }
     );
     const treeData = (await treeRes.json()) as {
       owner: string;
@@ -292,14 +570,22 @@ export function App() {
     const entries = treeData.entries || [];
 
     const priorityNames = new Set([
+      'package.json',
+      'vite.config.ts',
+      'vite.config.js',
       'index.html',
+      'src/App.tsx',
+      'src/App.jsx',
+      'src/main.tsx',
+      'src/main.jsx',
+      'index.js',
       'styles.css',
       'style.css',
       'app.js',
-      'script.js',
-      'main.js',
+      'main.py',
+      'app.py',
+      'requirements.txt',
       'README.md',
-      'package.json',
     ]);
     const sortedEntries = [...entries].sort((a, b) => {
       const aPrio = priorityNames.has(a.path) ? 0 : 1;
@@ -317,7 +603,8 @@ export function App() {
       updatedAt: now,
     }));
 
-    const preloadTargets = files.slice(0, 6);
+    // Preload up to 16 key project files so npm/vite builds have full source files on disk
+    const preloadTargets = files.slice(0, 16);
     await Promise.all(
       preloadTargets.map(async (target) => {
         try {
@@ -339,8 +626,11 @@ export function App() {
     );
 
     const initialFile =
+      files.find((f) => f.name === 'src/App.tsx' || f.name === 'src/App.jsx') ??
+      files.find((f) => f.name === 'index.js') ??
       files.find((f) => f.name === 'index.html') ??
-      files.find((f) => f.name === 'app.js') ??
+      files.find((f) => f.name === 'main.py' || f.name === 'app.py') ??
+      files.find((f) => f.name === 'package.json') ??
       files.find((f) => f.name === 'README.md') ??
       files[0];
 
@@ -353,6 +643,14 @@ export function App() {
       initialTabs.unshift(initialFile.id);
     }
 
+    const hasPackageJson = files.some((f) => f.name === 'package.json');
+    const hasHtml = files.some((f) => f.language === 'html');
+    const firstPy =
+      files.find((f) => f.name === 'main.py') ??
+      files.find((f) => f.name === 'app.py') ??
+      files.find((f) => f.language === 'python');
+
+    resetWorkspaceSession();
     setActiveProject({
       id: `github-${treeData.fullName}`,
       name: treeData.repo,
@@ -371,6 +669,16 @@ export function App() {
       updatedAt: now,
     });
     setConsoleEntries([]);
+    setPythonOutputEntries([]);
+    setPythonLastDurationMs(null);
+    if (hasPackageJson) {
+      setRunnerMode('terminal');
+    } else if (firstPy && !hasHtml) {
+      setRunnerMode('python');
+      setPythonEntryFile(firstPy.name);
+    } else {
+      setRunnerMode('web');
+    }
     setRunNonce((n) => n + 1);
   };
 
@@ -378,15 +686,25 @@ export function App() {
     name: string;
     description: string;
     isPrivate: boolean;
-    starterTemplate: 'web' | 'blank';
+    starterTemplate: StarterTemplateKind;
   }) => {
     const templateFiles =
-      params.starterTemplate === 'web' ? createStarterWebTemplateFiles(params.name) : [];
+      params.starterTemplate === 'react-vite'
+        ? createStarterReactViteTemplateFiles(params.name)
+        : params.starterTemplate === 'node'
+          ? createStarterNodeTemplateFiles(params.name)
+          : params.starterTemplate === 'web'
+            ? createStarterWebTemplateFiles(params.name)
+            : params.starterTemplate === 'python'
+              ? createStarterPythonTemplateFiles(params.name)
+              : [];
 
     const res = await fetch('/api/github/repos', {
       method: 'POST',
-      credentials: 'include',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        ...getAuthHeaders(),
+      },
       body: JSON.stringify({
         name: params.name,
         description: params.description,
@@ -407,9 +725,10 @@ export function App() {
     await handleImportRepo(data.repo.owner, data.repo.name, data.repo.defaultBranch);
   };
 
-  const handleDisconnect = async () => {
-    await disconnectGitHub();
+  const handleDisconnect = () => {
+    disconnectGitHub();
     if (activeProject?.github) {
+      resetWorkspaceSession();
       setActiveProject(null);
     }
   };
@@ -445,6 +764,11 @@ export function App() {
   };
 
   const handleCreateFile = (name: string) => {
+    const lang = inferLanguage(name);
+    if (lang === 'python') {
+      setRunnerMode('python');
+      setPythonEntryFile(name);
+    }
     setActiveProject((prev) => {
       if (!prev) return prev;
       if (prev.files.some((f) => f.name.toLowerCase() === name.toLowerCase())) {
@@ -454,7 +778,7 @@ export function App() {
       const newFile: IdeFile = {
         id: `f-${now}-${Math.random().toString(36).slice(2, 6)}`,
         name,
-        language: inferLanguage(name),
+        language: lang,
         content: '',
         loaded: true,
         isNew: true,
@@ -563,8 +887,10 @@ export function App() {
         `/api/github/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/commit`,
         {
           method: 'POST',
-          credentials: 'include',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            ...getAuthHeaders(),
+          },
           body: JSON.stringify({
             branch,
             message: commitMessage.trim() || 'Update from iPad IDE',
@@ -598,6 +924,18 @@ export function App() {
       setSaveError(err instanceof Error ? err.message : 'Save failed');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const isTopRunBusy =
+    (runnerMode === 'python' && (pythonStatus === 'loading' || pythonStatus === 'running')) ||
+    (runnerMode === 'terminal' && terminalRunning);
+
+  const handleTopStop = () => {
+    if (runnerMode === 'python') {
+      handleStopPython();
+    } else if (runnerMode === 'terminal') {
+      handleStopTerminalCommand();
     }
   };
 
@@ -674,35 +1012,35 @@ export function App() {
               }`}
             >
               <Eye className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Preview</span>
+              <span className="hidden sm:inline">Output</span>
             </button>
           </div>
         )}
 
-        {/* Right Actions: Connect GitHub, Save (Commit & Push), Install PWA, Theme, Run */}
+        {/* Right Actions: GitHub PAT, Save (Commit & Push), Install PWA, Theme, Run */}
         <div className="flex items-center gap-2 shrink-0">
           {!connected ? (
             <button
               type="button"
               disabled={connecting}
-              onClick={() => void requestGitHubAction(null)}
+              onClick={() => requestGitHubAction(null)}
               className="min-h-[38px] px-3 rounded-lg bg-slate-900 hover:bg-slate-800 dark:bg-white dark:hover:bg-slate-200 disabled:opacity-60 text-white dark:text-slate-900 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
             >
               {connecting ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
               ) : (
-                <Github className="w-3.5 h-3.5" />
+                <KeyRound className="w-3.5 h-3.5" />
               )}
-              <span>{connecting ? 'Connecting...' : 'Connect GitHub'}</span>
+              <span>{connecting ? 'Verifying...' : 'GitHub PAT'}</span>
             </button>
           ) : (
             <div className="hidden md:flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
               {user && <span className="font-medium">@{user.login}</span>}
               <button
                 type="button"
-                onClick={() => void handleDisconnect()}
+                onClick={handleDisconnect}
                 className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 whitespace-nowrap"
-                title="Disconnect GitHub"
+                title="Clear GitHub PAT from browser memory"
               >
                 <LogOut className="w-3.5 h-3.5" />
                 <span>Disconnect</span>
@@ -740,33 +1078,46 @@ export function App() {
             {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
           </button>
 
-          {activeProject && (
-            <button
-              type="button"
-              onClick={handleRun}
-              className="min-h-[38px] px-3.5 sm:px-4 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
-            >
-              <Play className="w-3.5 h-3.5 fill-current" />
-              <span>Run</span>
-            </button>
-          )}
+          {activeProject &&
+            (isTopRunBusy ? (
+              <button
+                type="button"
+                onClick={handleTopStop}
+                className="min-h-[38px] px-3.5 sm:px-4 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+              >
+                <Square className="w-3.5 h-3.5 fill-current" />
+                <span>Stop</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={handleRun}
+                className="min-h-[38px] px-3.5 sm:px-4 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+              >
+                <Play className="w-3.5 h-3.5 fill-current" />
+                <span>Run</span>
+              </button>
+            ))}
         </div>
       </header>
 
-      {/* Main IDE Layout: Project Tree Sidebar + Welcome Screen OR Active Editor/Preview */}
+      {/* Main IDE Layout: Project Tree Sidebar + Welcome Screen OR Active Editor/Output */}
       <div className="flex-1 min-h-0 flex relative overflow-hidden">
         {sidebarOpen && (
           <div className="absolute md:static inset-y-0 left-0 z-20 h-full shadow-lg md:shadow-none">
             <FileSidebar
               project={activeProject}
-              onRequestImportRepo={() => void requestGitHubAction('import')}
-              onRequestCreateRepo={() => void requestGitHubAction('create')}
+              onRequestImportRepo={() => requestGitHubAction('import')}
+              onRequestCreateRepo={() => requestGitHubAction('create')}
               onSelectFile={handleSelectFile}
               onCreateFile={handleCreateFile}
               onRenameFile={handleRenameFile}
               onDeleteFile={handleDeleteFile}
               onExportProject={handleExportProject}
-              onCloseProject={() => setActiveProject(null)}
+              onCloseProject={() => {
+                resetWorkspaceSession();
+                setActiveProject(null);
+              }}
             />
           </div>
         )}
@@ -777,15 +1128,34 @@ export function App() {
             connecting={connecting}
             user={user}
             authError={authError}
-            onConnectGitHub={() => void requestGitHubAction(null)}
-            onImportRepo={() => void requestGitHubAction('import')}
-            onCreateRepo={() => void requestGitHubAction('create')}
+            onConnectGitHub={() => requestGitHubAction(null)}
+            onImportRepo={() => requestGitHubAction('import')}
+            onCreateRepo={() => requestGitHubAction('create')}
+            onOpenReactViteScratchpad={() => {
+              resetWorkspaceSession();
+              setActiveProject(createReactViteScratchpadProject());
+              setRunnerMode('terminal');
+            }}
+            onOpenNodeScratchpad={() => {
+              resetWorkspaceSession();
+              setActiveProject(createNodeScratchpadProject());
+              setRunnerMode('terminal');
+            }}
             onOpenScratchpad={() => {
+              resetWorkspaceSession();
               setActiveProject(createLocalScratchpadProject());
+              setRunnerMode('web');
               setConsoleEntries([]);
               setRunNonce((n) => n + 1);
             }}
-            onOpenOAuthSetup={() => setGithubModalMode('setup')}
+            onOpenPythonScratchpad={() => {
+              resetWorkspaceSession();
+              setActiveProject(createPythonScratchpadProject());
+              setRunnerMode('python');
+              setPythonEntryFile('main.py');
+              setPythonOutputEntries([]);
+              setPythonLastDurationMs(null);
+            }}
           />
         ) : (
           <main className="flex-1 min-w-0 min-h-0 flex flex-col lg:flex-row overflow-hidden">
@@ -811,30 +1181,58 @@ export function App() {
 
             {viewMode !== 'editor' && (
               <PreviewConsole
+                projectName={activeProject.name}
+                workspaceSessionId={workspaceSessionId}
                 files={activeProject.files}
                 runNonce={runNonce}
+                runnerMode={runnerMode}
+                onChangeRunnerMode={setRunnerMode}
+                useProductionPreview={useProductionPreview}
+                onToggleProductionPreview={setUseProductionPreview}
                 onRun={handleRun}
                 consoleEntries={consoleEntries}
                 onClearConsole={() => setConsoleEntries([])}
+                terminalEntries={terminalEntries}
+                terminalRunning={terminalRunning}
+                buildOutput={buildOutput}
+                onRunTerminalCommand={handleRunTerminalCommand}
+                onStopTerminalCommand={handleStopTerminalCommand}
+                onClearTerminal={() => setTerminalEntries([])}
+                pythonEntryFile={pythonEntryFile}
+                onChangePythonEntryFile={setPythonEntryFile}
+                pythonStatus={pythonStatus}
+                pythonStatusMessage={pythonStatusMessage}
+                pythonOutputEntries={pythonOutputEntries}
+                pythonStdin={pythonStdin}
+                onChangePythonStdin={setPythonStdin}
+                pythonLastDurationMs={pythonLastDurationMs}
+                onRunPython={handleRunPython}
+                onStopPython={handleStopPython}
+                onClearPythonOutput={() => {
+                  setPythonOutputEntries([]);
+                  setPythonLastDurationMs(null);
+                }}
+                onEvalPythonRepl={handleEvalPythonRepl}
+                onInstallPythonPackage={handleInstallPythonPackage}
               />
             )}
           </main>
         )}
       </div>
 
-      {/* GitHub Create / Import / Setup Modals */}
+      {/* GitHub PAT / Create / Import Modals */}
       <GitHubModals
         mode={githubModalMode}
-        configured={configured}
-        redirectUri={redirectUri}
-        onClose={() => setGithubModalMode('none')}
+        connecting={connecting}
+        authError={authError}
+        getAuthHeaders={getAuthHeaders}
+        onClose={() => {
+          pendingAuthIntentRef.current = null;
+          setGithubModalMode('none');
+        }}
+        onConnectToken={handleConnectToken}
         onCreateRepo={handleCreateRepo}
         onImportRepo={handleImportRepo}
-        onOpenScratchpad={() => {
-          setActiveProject(createLocalScratchpadProject());
-          setConsoleEntries([]);
-          setRunNonce((n) => n + 1);
-        }}
       />
 
       {/* Save (Commit & Push) Confirmation Modal */}

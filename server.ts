@@ -1,21 +1,9 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import express, { type Request, type Response } from 'express';
-import cookieParser from 'cookie-parser';
 import { WebSocketServer } from 'ws';
-import {
-  SESSION_COOKIE_NAME,
-  STATE_COOKIE_NAME,
-  consumeOAuthState,
-  createOAuthState,
-  deleteSessionToken,
-  getRedirectUri,
-  getSessionToken,
-  isAllowedRequestOrigin,
-  renderOAuthCallbackHtml,
-  saveSessionToken,
-} from './server/oauthHelpers.ts';
 import {
   disposeLspSession,
   getOrCreateLspSession,
@@ -23,38 +11,58 @@ import {
   type JsonRpcNotification,
   type JsonRpcRequest,
 } from './server/lspEngine.ts';
+import {
+  createDistZipBuffer,
+  disposeWorkspaceSession,
+  inspectBuildOutput,
+  isValidWorkspaceSessionId,
+  killWorkspaceProcess,
+  resolveDistArtifactPath,
+  runTerminalCommand,
+  syncWorkspaceFilesToDisk,
+  type SyncFileInput,
+} from './server/workspaceRunner.ts';
 
-const GITHUB_AUTHORIZE_URL = 'https://github.com/login/oauth/authorize';
-const GITHUB_TOKEN_URL = 'https://github.com/login/oauth/access_token';
 const GITHUB_API_BASE = 'https://api.github.com';
-const GITHUB_SCOPE = 'repo workflow user read:org write:org gist delete_repo';
-
 const VALID_GITHUB_SEGMENT = /^[a-zA-Z0-9._-]+$/;
 
 const app = express();
 app.set('trust proxy', 1);
-app.use(express.json({ limit: '5mb' }));
-app.use(cookieParser());
+app.use(express.json({ limit: '10mb' }));
 
-const BASE_COOKIE_OPTIONS = {
-  httpOnly: true,
-  secure: true,
-  sameSite: 'none' as const,
-  path: '/',
-};
+function isAllowedRequestOrigin(req: Request | http.IncomingMessage): boolean {
+  const originHeader = req.headers.origin;
+  if (!originHeader) return true;
 
-const STATE_COOKIE_BASE = {
-  httpOnly: true,
-  secure: true,
-  sameSite: 'none' as const,
-  path: '/auth/callback',
-};
+  const allowedOrigins = new Set<string>();
+  const appUrl = process.env['APP_URL'];
+  if (appUrl) {
+    try {
+      allowedOrigins.add(new URL(appUrl).origin);
+    } catch {
+      // ignore invalid APP_URL
+    }
+  }
 
-function requireSessionToken(req: Request, res: Response): string | null {
-  const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
-  const token = getSessionToken(sid);
-  if (!token) {
-    res.status(401).json({ error: 'Not authenticated with GitHub' });
+  const forwardedHost = req.headers['x-forwarded-host'];
+  const host = (Array.isArray(forwardedHost) ? forwardedHost[0] : forwardedHost) || req.headers.host;
+  if (host) {
+    allowedOrigins.add(`https://${host}`);
+    allowedOrigins.add(`http://${host}`);
+  }
+
+  return allowedOrigins.has(originHeader);
+}
+
+function extractBearerToken(req: Request, res: Response): string | null {
+  const auth = req.headers.authorization;
+  if (typeof auth !== 'string' || !auth.startsWith('Bearer ')) {
+    res.status(401).json({ error: 'GitHub Personal Access Token required' });
+    return null;
+  }
+  const token = auth.slice(7).trim();
+  if (!token || token.length > 300 || /[\r\n]/.test(token)) {
+    res.status(401).json({ error: 'Invalid GitHub token format' });
     return null;
   }
   return token;
@@ -83,112 +91,24 @@ async function githubFetch(
   });
 }
 
-// 1. Return GitHub authorization URL with single-use browser-bound CSRF state
-app.get('/api/auth/url', (_req, res) => {
-  const clientId = process.env['GITHUB_CLIENT_ID'];
-  if (!clientId) {
-    res.status(500).json({
-      error: 'GITHUB_CLIENT_ID is not configured in Settings > Secrets.',
-    });
+// 1. Verify GitHub Personal Access Token (stateless — never stored on server)
+app.post('/api/github/verify', async (req, res) => {
+  if (!isAllowedRequestOrigin(req)) {
+    res.status(403).json({ error: 'Forbidden origin' });
     return;
   }
-
-  const { state, nonce } = createOAuthState();
-  res.cookie(STATE_COOKIE_NAME, nonce, {
-    ...STATE_COOKIE_BASE,
-    maxAge: 10 * 60 * 1000,
-  });
-
-  const redirectUri = getRedirectUri('/auth/callback');
-  const params = new URLSearchParams({
-    client_id: clientId,
-    redirect_uri: redirectUri,
-    response_type: 'code',
-    scope: GITHUB_SCOPE,
-    state,
-  });
-  res.json({ url: `${GITHUB_AUTHORIZE_URL}?${params.toString()}`, redirectUri });
-});
-
-// 2. Callback handler (both with and without trailing slash)
-app.get(['/auth/callback', '/auth/callback/'], async (req, res) => {
-  const error = typeof req.query['error'] === 'string' ? req.query['error'] : undefined;
-  const code = typeof req.query['code'] === 'string' ? req.query['code'] : undefined;
-  const state = typeof req.query['state'] === 'string' ? req.query['state'] : undefined;
-  const stateNonce = req.cookies?.[STATE_COOKIE_NAME] as string | undefined;
-
-  res.clearCookie(STATE_COOKIE_NAME, STATE_COOKIE_BASE);
-
-  if (error || !code || !consumeOAuthState(state, stateNonce)) {
-    res
-      .status(400)
-      .type('html')
-      .send(renderOAuthCallbackHtml(false, error || 'Invalid OAuth state'));
-    return;
-  }
-
-  try {
-    const tokenResp = await fetch(GITHUB_TOKEN_URL, {
-      method: 'POST',
-      headers: {
-        Accept: 'application/json',
-        'Content-Type': 'application/x-www-form-urlencoded',
-      },
-      body: new URLSearchParams({
-        grant_type: 'authorization_code',
-        client_id: process.env['GITHUB_CLIENT_ID'] || '',
-        client_secret: process.env['GITHUB_CLIENT_SECRET'] || '',
-        code,
-        redirect_uri: getRedirectUri('/auth/callback'),
-      }),
-    });
-
-    const tokenData = (await tokenResp.json()) as {
-      access_token?: string;
-      error?: string;
-      error_description?: string;
-    };
-
-    if (!tokenResp.ok || !tokenData.access_token) {
-      throw new Error(tokenData.error_description || tokenData.error || 'Token exchange failed');
-    }
-
-    const sessionId = crypto.randomBytes(32).toString('hex');
-    saveSessionToken(sessionId, tokenData.access_token);
-    res.cookie(SESSION_COOKIE_NAME, sessionId, {
-      ...BASE_COOKIE_OPTIONS,
-      maxAge: 7 * 24 * 60 * 60 * 1000,
-    });
-    res.type('html').send(renderOAuthCallbackHtml(true));
-  } catch (err) {
-    console.error('OAuth callback error:', err);
-    res
-      .status(500)
-      .type('html')
-      .send(renderOAuthCallbackHtml(false, 'Token exchange failed'));
-  }
-});
-
-// 3. Session status & authenticated GitHub profile
-app.get('/api/auth/status', async (req, res) => {
-  const configured = Boolean(
-    process.env['GITHUB_CLIENT_ID'] && process.env['GITHUB_CLIENT_SECRET']
-  );
-  const redirectUri = getRedirectUri('/auth/callback');
-  const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
-  const token = getSessionToken(sid);
-
-  if (!token) {
-    res.json({ connected: false, configured, redirectUri });
-    return;
-  }
+  const token = extractBearerToken(req, res);
+  if (!token) return;
 
   try {
     const userRes = await githubFetch(token, '/user');
     if (!userRes.ok) {
-      deleteSessionToken(sid);
-      res.clearCookie(SESSION_COOKIE_NAME, BASE_COOKIE_OPTIONS);
-      res.json({ connected: false, configured, redirectUri });
+      res.status(401).json({
+        error:
+          userRes.status === 401
+            ? 'GitHub rejected this token. Check that it has not expired and includes repo access.'
+            : `GitHub verification failed (${userRes.status})`,
+      });
       return;
     }
     const user = (await userRes.json()) as {
@@ -197,35 +117,22 @@ app.get('/api/auth/status', async (req, res) => {
       avatar_url: string;
     };
     res.json({
-      connected: true,
-      configured,
-      redirectUri,
       user: {
         login: user.login,
         name: user.name,
         avatarUrl: user.avatar_url,
       },
     });
-  } catch {
-    res.json({ connected: true, configured, redirectUri });
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Failed to reach GitHub API',
+    });
   }
 });
 
-// 4. Logout (CSRF origin check enforced)
-app.post('/api/auth/logout', (req, res) => {
-  if (!isAllowedRequestOrigin(req.headers.origin)) {
-    res.status(403).json({ error: 'Forbidden origin' });
-    return;
-  }
-  const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
-  deleteSessionToken(sid);
-  res.clearCookie(SESSION_COOKIE_NAME, BASE_COOKIE_OPTIONS);
-  res.json({ ok: true });
-});
-
-// 5. List repositories for authenticated user
+// 2. List repositories for PAT owner
 app.get('/api/github/repos', async (req, res) => {
-  const token = requireSessionToken(req, res);
+  const token = extractBearerToken(req, res);
   if (!token) return;
 
   try {
@@ -257,13 +164,13 @@ app.get('/api/github/repos', async (req, res) => {
   }
 });
 
-// 6. Create a new GitHub repository (CSRF origin check enforced)
+// 3. Create a new GitHub repository
 app.post('/api/github/repos', async (req, res) => {
-  if (!isAllowedRequestOrigin(req.headers.origin)) {
+  if (!isAllowedRequestOrigin(req)) {
     res.status(403).json({ error: 'Forbidden origin' });
     return;
   }
-  const token = requireSessionToken(req, res);
+  const token = extractBearerToken(req, res);
   if (!token) return;
 
   const body = (req.body || {}) as {
@@ -303,7 +210,6 @@ app.post('/api/github/repos', async (req, res) => {
     const owner = String(ownerObj?.['login'] || '');
     const defaultBranch = String(created['default_branch'] || 'main');
 
-    // If starter template files were provided, commit them to the newly created repo
     if (Array.isArray(body.templateFiles) && body.templateFiles.length > 0 && owner) {
       const validFiles = body.templateFiles.filter(
         (f) => typeof f.path === 'string' && typeof f.content === 'string' && validateSafeRelativePath(f.path)
@@ -338,9 +244,9 @@ app.post('/api/github/repos', async (req, res) => {
   }
 });
 
-// 7. Fetch repository file tree (and initial contents for small text files)
+// 4. Fetch repository file tree
 app.get('/api/github/repos/:owner/:repo/tree', async (req, res) => {
-  const token = requireSessionToken(req, res);
+  const token = extractBearerToken(req, res);
   if (!token) return;
 
   const { owner, repo } = req.params;
@@ -375,7 +281,6 @@ app.get('/api/github/repos/:owner/:repo/tree', async (req, res) => {
     );
 
     if (refRes.status === 404 || refRes.status === 409) {
-      // Empty repository with no commits yet
       res.json({
         owner,
         repo,
@@ -437,9 +342,9 @@ app.get('/api/github/repos/:owner/:repo/tree', async (req, res) => {
   }
 });
 
-// 8. Fetch individual file content from a repository
+// 5. Fetch individual file content from a repository
 app.get('/api/github/repos/:owner/:repo/file', async (req, res) => {
-  const token = requireSessionToken(req, res);
+  const token = extractBearerToken(req, res);
   if (!token) return;
 
   const { owner, repo } = req.params;
@@ -501,7 +406,6 @@ async function commitFilesToBranch(
     `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/ref/heads/${encodeURIComponent(branch)}`
   );
 
-  // Handle completely empty repo (no initial commit yet) via Contents API for first file
   if (refRes.status === 404 || refRes.status === 409) {
     if (upserts.length === 0) {
       throw new Error('Cannot commit empty file set to an uninitialized repository');
@@ -528,7 +432,6 @@ async function commitFilesToBranch(
       const initData = (await initRes.json()) as { commit?: { sha?: string } };
       return { commitSha: initData.commit?.sha || '' };
     }
-    // Commit remaining files via Git Data API now that branch exists
     return commitFilesToBranch(token, owner, repo, branch, message, upserts.slice(1), deletes);
   }
 
@@ -649,13 +552,13 @@ async function commitFilesToBranch(
   return { commitSha: newCommitData.sha };
 }
 
-// 9. Commit and push modified/added/deleted files to GitHub (CSRF origin check enforced)
+// 6. Commit and push modified/added/deleted files to GitHub
 app.post('/api/github/repos/:owner/:repo/commit', async (req, res) => {
-  if (!isAllowedRequestOrigin(req.headers.origin)) {
+  if (!isAllowedRequestOrigin(req)) {
     res.status(403).json({ error: 'Forbidden origin' });
     return;
   }
-  const token = requireSessionToken(req, res);
+  const token = extractBearerToken(req, res);
   if (!token) return;
 
   const { owner, repo } = req.params;
@@ -699,9 +602,164 @@ app.post('/api/github/repos/:owner/:repo/commit', async (req, res) => {
   }
 });
 
-// 10. Language Server Protocol (HTTP JSON-RPC 2.0 fallback & diagnostics)
+// 7. Node.js Workspace Sync, Terminal Fallback, Production dist/ Preview & ZIP Download
+app.post('/api/workspace/:sessionId/sync', (req, res) => {
+  if (!isAllowedRequestOrigin(req)) {
+    res.status(403).json({ error: 'Forbidden origin' });
+    return;
+  }
+  const { sessionId } = req.params;
+  if (!isValidWorkspaceSessionId(sessionId)) {
+    res.status(400).json({ error: 'Invalid workspace session' });
+    return;
+  }
+  const body = (req.body || {}) as { files?: SyncFileInput[] };
+  const files = Array.isArray(body.files) ? body.files : [];
+  try {
+    syncWorkspaceFilesToDisk(sessionId, files);
+    const buildOutput = inspectBuildOutput(sessionId);
+    res.json({ ok: true, buildOutput });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Workspace sync failed' });
+  }
+});
+
+app.get('/api/workspace/:sessionId/dist', (req, res) => {
+  const { sessionId } = req.params;
+  if (!isValidWorkspaceSessionId(sessionId)) {
+    res.status(400).json({ error: 'Invalid workspace session' });
+    return;
+  }
+  try {
+    res.json(inspectBuildOutput(sessionId));
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to inspect dist/' });
+  }
+});
+
+app.get('/api/workspace/:sessionId/download-dist', (req, res) => {
+  const { sessionId } = req.params;
+  if (!isValidWorkspaceSessionId(sessionId)) {
+    res.status(400).json({ error: 'Invalid workspace session' });
+    return;
+  }
+  try {
+    const archive = createDistZipBuffer(sessionId);
+    if (!archive) {
+      res.status(404).json({ error: 'No production build folder (dist/) found yet. Run npm run build first.' });
+      return;
+    }
+    const rawName = typeof req.query['name'] === 'string' ? req.query['name'] : 'production';
+    const safeName = rawName.toLowerCase().replace(/[^a-z0-9-_]+/g, '-').slice(0, 48) || 'production';
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="${safeName}-${archive.outputDir}.zip"`
+    );
+    res.send(archive.buffer);
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to package dist/' });
+  }
+});
+
+app.post('/api/workspace/:sessionId/exec', async (req, res) => {
+  if (!isAllowedRequestOrigin(req)) {
+    res.status(403).json({ error: 'Forbidden origin' });
+    return;
+  }
+  const { sessionId } = req.params;
+  if (!isValidWorkspaceSessionId(sessionId)) {
+    res.status(400).json({ error: 'Invalid workspace session' });
+    return;
+  }
+  const body = (req.body || {}) as { command?: string; files?: SyncFileInput[] };
+  if (typeof body.command !== 'string' || !body.command.trim()) {
+    res.status(400).json({ error: 'Command is required' });
+    return;
+  }
+  try {
+    if (Array.isArray(body.files)) {
+      syncWorkspaceFilesToDisk(sessionId, body.files);
+    }
+    const chunks: Array<{ stream: 'stdout' | 'stderr'; text: string }> = [];
+    const result = await runTerminalCommand(sessionId, body.command, (stream, text) => {
+      chunks.push({ stream, text });
+    });
+    res.json({
+      exitCode: result.exitCode,
+      chunks,
+      buildOutput: result.buildOutput,
+      files: result.files,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Command execution failed' });
+  }
+});
+
+app.post('/api/workspace/:sessionId/kill', (req, res) => {
+  if (!isAllowedRequestOrigin(req)) {
+    res.status(403).json({ error: 'Forbidden origin' });
+    return;
+  }
+  const { sessionId } = req.params;
+  if (!isValidWorkspaceSessionId(sessionId)) {
+    res.status(400).json({ error: 'Invalid workspace session' });
+    return;
+  }
+  res.json({ killed: killWorkspaceProcess(sessionId) });
+});
+
+app.delete('/api/workspace/:sessionId', (req, res) => {
+  if (!isAllowedRequestOrigin(req)) {
+    res.status(403).json({ error: 'Forbidden origin' });
+    return;
+  }
+  const { sessionId } = req.params;
+  if (!isValidWorkspaceSessionId(sessionId)) {
+    res.status(400).json({ error: 'Invalid workspace session' });
+    return;
+  }
+  disposeWorkspaceSession(sessionId);
+  res.json({ ok: true });
+});
+
+// Serve built production dist/ folder live for previewing compiled React/Vite apps
+app.get(/^\/api\/workspace\/([a-zA-Z0-9_-]{8,64})\/preview(?:\/(.*))?$/, (req, res) => {
+  const sessionId = req.params[0];
+  const relAsset = req.params[1] || 'index.html';
+  if (!isValidWorkspaceSessionId(sessionId)) {
+    res.status(400).send('Invalid workspace session');
+    return;
+  }
+  const resolved = resolveDistArtifactPath(sessionId, relAsset);
+  if (!resolved) {
+    res
+      .status(404)
+      .type('text/plain')
+      .send('Production build output not found. Run "npm run build" in the terminal first.');
+    return;
+  }
+
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Access-Control-Allow-Origin', '*');
+
+  // Rewrite root-relative Vite asset paths inside preview HTML only so builds with default base="/" render seamlessly
+  if (path.basename(resolved.fullPath).toLowerCase() === 'index.html') {
+    const baseHref = `/api/workspace/${encodeURIComponent(sessionId)}/preview/`;
+    let html = fs.readFileSync(resolved.fullPath, 'utf8');
+    html = html
+      .replace(/(src|href)="\/(?!\/)/g, `$1="${baseHref}`)
+      .replace(/(src|href)='\/(?!\/)/g, `$1='${baseHref}`);
+    res.type('html').send(html);
+    return;
+  }
+
+  res.sendFile(resolved.fullPath);
+});
+
+// 8. Language Server Protocol (HTTP JSON-RPC 2.0 fallback & diagnostics)
 app.post('/api/lsp', async (req, res) => {
-  if (req.headers.origin && !isAllowedRequestOrigin(req.headers.origin)) {
+  if (!isAllowedRequestOrigin(req)) {
     res.status(403).json({ error: 'Forbidden origin' });
     return;
   }
@@ -760,9 +818,10 @@ async function startServer() {
   }
 
   const server = http.createServer(app);
-  const wss = new WebSocketServer({ noServer: true });
+  const lspWss = new WebSocketServer({ noServer: true });
+  const termWss = new WebSocketServer({ noServer: true });
 
-  wss.on('connection', (ws) => {
+  lspWss.on('connection', (ws) => {
     const sessionKey = `ws-${crypto.randomUUID()}`;
     const engine = getOrCreateLspSession(sessionKey);
 
@@ -795,19 +854,84 @@ async function startServer() {
     });
   });
 
+  termWss.on('connection', (ws) => {
+    let activeSessionId: string | null = null;
+
+    ws.on('message', async (raw) => {
+      try {
+        const msg = JSON.parse(raw.toString()) as {
+          type?: string;
+          sessionId?: string;
+          command?: string;
+          files?: SyncFileInput[];
+        };
+
+        const sessionId = typeof msg.sessionId === 'string' ? msg.sessionId : activeSessionId;
+        if (!sessionId || !isValidWorkspaceSessionId(sessionId)) {
+          if (ws.readyState === ws.OPEN) {
+            ws.send(JSON.stringify({ type: 'error', text: 'Invalid workspace session ID' }));
+          }
+          return;
+        }
+        activeSessionId = sessionId;
+
+        if (msg.type === 'kill') {
+          killWorkspaceProcess(sessionId);
+          return;
+        }
+
+        if (msg.type === 'exec' && typeof msg.command === 'string') {
+          if (Array.isArray(msg.files)) {
+            syncWorkspaceFilesToDisk(sessionId, msg.files);
+          }
+          const result = await runTerminalCommand(sessionId, msg.command, (stream, text) => {
+            if (ws.readyState === ws.OPEN) {
+              ws.send(JSON.stringify({ type: stream, text }));
+            }
+          });
+          if (ws.readyState === ws.OPEN) {
+            ws.send(
+              JSON.stringify({
+                type: 'exit',
+                exitCode: result.exitCode,
+                buildOutput: result.buildOutput,
+                files: result.files,
+              })
+            );
+          }
+        }
+      } catch (err) {
+        if (ws.readyState === ws.OPEN) {
+          ws.send(
+            JSON.stringify({
+              type: 'error',
+              text: err instanceof Error ? err.message : 'Terminal error',
+            })
+          );
+        }
+      }
+    });
+  });
+
   server.on('upgrade', (req, socket, head) => {
     const reqPath = (req.url || '').split('?')[0];
-    if (reqPath !== '/api/lsp') {
+    if (!isAllowedRequestOrigin(req)) {
       socket.destroy();
       return;
     }
-    if (req.headers.origin && !isAllowedRequestOrigin(req.headers.origin)) {
-      socket.destroy();
+    if (reqPath === '/api/lsp') {
+      lspWss.handleUpgrade(req, socket, head, (ws) => {
+        lspWss.emit('connection', ws, req);
+      });
       return;
     }
-    wss.handleUpgrade(req, socket, head, (ws) => {
-      wss.emit('connection', ws, req);
-    });
+    if (reqPath === '/api/terminal') {
+      termWss.handleUpgrade(req, socket, head, (ws) => {
+        termWss.emit('connection', ws, req);
+      });
+      return;
+    }
+    socket.destroy();
   });
 
   server.listen(port, '0.0.0.0', () => {

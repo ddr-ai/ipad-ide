@@ -1,5 +1,5 @@
 import React from 'react';
-import { ArrowDownToLine, FolderPlus, Github, Loader2 } from 'lucide-react';
+import { ArrowDownToLine, FolderPlus, KeyRound, Loader2 } from 'lucide-react';
 import { GitHubUser } from '../types/ide';
 
 interface WelcomeScreenProps {
@@ -10,8 +10,10 @@ interface WelcomeScreenProps {
   onConnectGitHub: () => void;
   onImportRepo: () => void;
   onCreateRepo: () => void;
+  onOpenReactViteScratchpad: () => void;
+  onOpenNodeScratchpad: () => void;
   onOpenScratchpad: () => void;
-  onOpenOAuthSetup: () => void;
+  onOpenPythonScratchpad: () => void;
 }
 
 export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
@@ -22,8 +24,10 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
   onConnectGitHub,
   onImportRepo,
   onCreateRepo,
+  onOpenReactViteScratchpad,
+  onOpenNodeScratchpad,
   onOpenScratchpad,
-  onOpenOAuthSetup,
+  onOpenPythonScratchpad,
 }) => {
   return (
     <main className="flex-1 min-w-0 min-h-0 flex flex-col items-center justify-center p-6 bg-slate-50 dark:bg-slate-950">
@@ -36,8 +40,8 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
           </h1>
           <p className="text-sm text-slate-500 dark:text-slate-400">
             {connected
-              ? 'Create a new repository on GitHub or import an existing one into your project tree.'
-              : 'Connect your GitHub account to create a new repository, import an existing repo, and save commits directly from the IDE.'}
+              ? 'Create or import a GitHub repository, or start a local workspace with Node.js, React/Vite builds, and Python.'
+              : 'Connect with a GitHub Personal Access Token (kept in browser memory only) to sync repositories, or launch a local workspace.'}
           </p>
         </div>
 
@@ -52,9 +56,9 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
               {connecting ? (
                 <Loader2 className="w-4 h-4 animate-spin" />
               ) : (
-                <Github className="w-4 h-4" />
+                <KeyRound className="w-4 h-4" />
               )}
-              <span>{connecting ? 'Connecting...' : 'Connect GitHub'}</span>
+              <span>{connecting ? 'Verifying...' : 'Connect GitHub PAT'}</span>
             </button>
 
             <button
@@ -95,23 +99,49 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
           </p>
         )}
 
-        <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-2">
-          <button
-            type="button"
-            onClick={onOpenScratchpad}
-            className="text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 underline-offset-4 hover:underline transition-colors"
-          >
-            Or open a local scratchpad
-          </button>
-          {!connected && (
+        <div className="pt-2 space-y-2">
+          <div className="text-[11px] font-medium text-slate-400 dark:text-slate-500">
+            Start a local workspace
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-2">
             <button
               type="button"
-              onClick={onOpenOAuthSetup}
-              className="text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 underline-offset-4 hover:underline transition-colors"
+              onClick={onOpenReactViteScratchpad}
+              className="text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 underline-offset-4 hover:underline transition-colors"
             >
-              View OAuth callback URL
+              React + Vite
             </button>
-          )}
+            <span className="text-slate-300 dark:text-slate-700" aria-hidden="true">
+              ·
+            </span>
+            <button
+              type="button"
+              onClick={onOpenNodeScratchpad}
+              className="text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 underline-offset-4 hover:underline transition-colors"
+            >
+              Node.js
+            </button>
+            <span className="text-slate-300 dark:text-slate-700" aria-hidden="true">
+              ·
+            </span>
+            <button
+              type="button"
+              onClick={onOpenPythonScratchpad}
+              className="text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 underline-offset-4 hover:underline transition-colors"
+            >
+              Python
+            </button>
+            <span className="text-slate-300 dark:text-slate-700" aria-hidden="true">
+              ·
+            </span>
+            <button
+              type="button"
+              onClick={onOpenScratchpad}
+              className="text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 underline-offset-4 hover:underline transition-colors"
+            >
+              Web HTML/JS
+            </button>
+          </div>
         </div>
       </div>
     </main>
