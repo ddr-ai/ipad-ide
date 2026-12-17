@@ -241,7 +241,7 @@ export const GitHubModals: React.FC<GitHubModalsProps> = ({
                 className="min-h-[40px] px-4 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5"
               >
                 {connecting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                <span>{connecting ? 'Verifying...' : 'Connect'}</span>
+                <span>{connecting ? 'Saving...' : 'Save Token'}</span>
               </button>
             </div>
           </form>

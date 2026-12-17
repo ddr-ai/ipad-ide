@@ -1128,7 +1128,8 @@ export function App() {
             connecting={connecting}
             user={user}
             authError={authError}
-            onConnectGitHub={() => requestGitHubAction(null)}
+            onSavePatToken={(pat) => connectWithToken(pat, null)}
+            onDisconnectGitHub={handleDisconnect}
             onImportRepo={() => requestGitHubAction('import')}
             onCreateRepo={() => requestGitHubAction('create')}
             onOpenReactViteScratchpad={() => {

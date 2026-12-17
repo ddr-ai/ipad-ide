@@ -1,5 +1,13 @@
-import React from 'react';
-import { ArrowDownToLine, FolderPlus, KeyRound, Loader2 } from 'lucide-react';
+import React, { useState } from 'react';
+import {
+  ArrowDownToLine,
+  Eye,
+  EyeOff,
+  FolderPlus,
+  KeyRound,
+  Loader2,
+  LogOut,
+} from 'lucide-react';
 import { GitHubUser } from '../types/ide';
 
 interface WelcomeScreenProps {
@@ -7,7 +15,8 @@ interface WelcomeScreenProps {
   connecting: boolean;
   user: GitHubUser | null;
   authError: string | null;
-  onConnectGitHub: () => void;
+  onSavePatToken: (token: string) => Promise<boolean>;
+  onDisconnectGitHub: () => void;
   onImportRepo: () => void;
   onCreateRepo: () => void;
   onOpenReactViteScratchpad: () => void;
@@ -21,7 +30,8 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
   connecting,
   user,
   authError,
-  onConnectGitHub,
+  onSavePatToken,
+  onDisconnectGitHub,
   onImportRepo,
   onCreateRepo,
   onOpenReactViteScratchpad,
@@ -29,6 +39,19 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
   onOpenScratchpad,
   onOpenPythonScratchpad,
 }) => {
+  const [patInput, setPatInput] = useState('');
+  const [showPat, setShowPat] = useState(false);
+
+  const handleSubmitPat = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!patInput.trim() || connecting) return;
+    const ok = await onSavePatToken(patInput);
+    if (ok) {
+      setPatInput('');
+      setShowPat(false);
+    }
+  };
+
   return (
     <main className="flex-1 min-w-0 min-h-0 flex flex-col items-center justify-center p-6 bg-slate-50 dark:bg-slate-950">
       <div className="w-full max-w-lg text-center space-y-6">
@@ -41,65 +64,101 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
           <p className="text-sm text-slate-500 dark:text-slate-400">
             {connected
               ? 'Create or import a GitHub repository, or start a local workspace with Node.js, React/Vite builds, and Python.'
-              : 'Connect with a GitHub Personal Access Token (kept in browser memory only) to sync repositories, or launch a local workspace.'}
+              : 'Enter a GitHub Personal Access Token to import, create, and push repositories, or open a local workspace.'}
           </p>
         </div>
 
         {!connected ? (
-          <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-center gap-3">
-            <button
-              type="button"
-              disabled={connecting}
-              onClick={onConnectGitHub}
-              className="min-h-[44px] px-5 py-2.5 rounded-lg bg-slate-900 hover:bg-slate-800 dark:bg-white dark:hover:bg-slate-200 disabled:opacity-60 text-white dark:text-slate-900 text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
+          <form
+            onSubmit={handleSubmitPat}
+            className="w-full rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 text-left space-y-3 shadow-xs"
+          >
+            <label
+              htmlFor="welcome-github-pat"
+              className="flex items-center gap-1.5 text-xs font-medium text-slate-700 dark:text-slate-300"
             >
-              {connecting ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
-              ) : (
-                <KeyRound className="w-4 h-4" />
-              )}
-              <span>{connecting ? 'Verifying...' : 'Connect GitHub PAT'}</span>
-            </button>
+              <KeyRound className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+              <span>GitHub Personal Access Token</span>
+            </label>
 
-            <button
-              type="button"
-              disabled={connecting}
-              onClick={onImportRepo}
-              className="min-h-[44px] px-5 py-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-60 text-slate-900 dark:text-slate-100 text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
-            >
-              <ArrowDownToLine className="w-4 h-4" />
-              <span>Import Repo</span>
-            </button>
-          </div>
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+              <div className="relative flex-1 min-w-0">
+                <input
+                  id="welcome-github-pat"
+                  type={showPat ? 'text' : 'password'}
+                  value={patInput}
+                  onChange={(e) => setPatInput(e.target.value)}
+                  placeholder="ghp_... or github_pat_..."
+                  autoComplete="off"
+                  spellCheck={false}
+                  className="w-full min-h-[42px] pl-3 pr-10 py-2 font-mono text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPat((prev) => !prev)}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 p-1.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                  aria-label={showPat ? 'Hide token' : 'Show token'}
+                >
+                  {showPat ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
+
+              <button
+                type="submit"
+                disabled={connecting || !patInput.trim()}
+                className="min-h-[42px] px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+              >
+                {connecting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>{connecting ? 'Saving...' : 'Save Token'}</span>
+              </button>
+            </div>
+
+            <p className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+              Stored only in browser memory for this session and cleared on refresh or disconnect.
+              Needs classic <code className="font-mono">repo</code> scope or fine-grained Contents
+              access.
+            </p>
+
+            {authError && (
+              <p role="alert" className="text-xs text-red-600 dark:text-red-400">
+                {authError}
+              </p>
+            )}
+          </form>
         ) : (
-          <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-center gap-3">
-            <button
-              type="button"
-              onClick={onImportRepo}
-              className="min-h-[44px] px-5 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
-            >
-              <ArrowDownToLine className="w-4 h-4" />
-              <span>Import Repo</span>
-            </button>
+          <div className="space-y-3">
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-center gap-3">
+              <button
+                type="button"
+                onClick={onImportRepo}
+                className="min-h-[44px] px-5 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
+              >
+                <ArrowDownToLine className="w-4 h-4" />
+                <span>Import Repo</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={onCreateRepo}
+                className="min-h-[44px] px-5 py-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-900 dark:text-slate-100 text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
+              >
+                <FolderPlus className="w-4 h-4" />
+                <span>Create Repo</span>
+              </button>
+            </div>
 
             <button
               type="button"
-              onClick={onCreateRepo}
-              className="min-h-[44px] px-5 py-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-900 dark:text-slate-100 text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
+              onClick={onDisconnectGitHub}
+              className="text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 inline-flex items-center gap-1.5 transition-colors"
             >
-              <FolderPlus className="w-4 h-4" />
-              <span>Create Repo</span>
+              <LogOut className="w-3.5 h-3.5" />
+              <span>Clear saved token (@{user?.login})</span>
             </button>
           </div>
         )}
 
-        {authError && (
-          <p role="alert" className="text-xs text-red-600 dark:text-red-400">
-            {authError}
-          </p>
-        )}
-
-        <div className="pt-2 space-y-2">
+        <div className="pt-1 space-y-2">
           <div className="text-[11px] font-medium text-slate-400 dark:text-slate-500">
             Start a local workspace
           </div>
