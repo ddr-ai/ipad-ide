@@ -11,15 +11,18 @@ import {
   Globe,
   Code2,
   Download,
+  Sparkles,
 } from 'lucide-react';
 import { ConsoleEntry, IdeFile, PreviewDevice } from '../types/ide';
 import { buildPreviewHtml } from '../utils/bundler';
 import { PythonOutputEntry, PythonRuntimeStatus } from '../utils/pythonRunner';
 import { BuildOutputSummary, TerminalEntry } from '../utils/terminalClient';
+import { AiApiKeys, AiProvider, AiProviderStatus } from '../utils/aiClient';
 import { PythonRunnerPanel } from './PythonRunnerPanel';
 import { NodeTerminalPanel } from './NodeTerminalPanel';
+import { AiAssistantPanel } from './AiAssistantPanel';
 
-export type RunnerMode = 'web' | 'terminal' | 'python';
+export type RunnerMode = 'web' | 'terminal' | 'python' | 'ai';
 
 interface PreviewConsoleProps {
   projectName: string;
@@ -54,6 +57,18 @@ interface PreviewConsoleProps {
   onClearPythonOutput: () => void;
   onEvalPythonRepl: (code: string) => void;
   onInstallPythonPackage: (pkg: string) => void;
+  // AI Assistant props
+  activeFile: IdeFile | undefined;
+  aiProvider: AiProvider;
+  onChangeAiProvider: (provider: AiProvider) => void;
+  aiProviderStatus: AiProviderStatus | null;
+  aiApiKeys: AiApiKeys;
+  onUpdateAiApiKey: (provider: AiProvider, key: string) => void;
+  aiAutocompleteEnabled: boolean;
+  onToggleAiAutocomplete: (enabled: boolean) => void;
+  onInsertAiCodeAtCursor: (code: string) => void;
+  onReplaceActiveFileWithAiCode: (code: string) => void;
+  onCreateFileWithAiCode: (fileName: string, code: string) => void;
 }
 
 export const PreviewConsole: React.FC<PreviewConsoleProps> = ({
@@ -87,6 +102,17 @@ export const PreviewConsole: React.FC<PreviewConsoleProps> = ({
   onClearPythonOutput,
   onEvalPythonRepl,
   onInstallPythonPackage,
+  activeFile,
+  aiProvider,
+  onChangeAiProvider,
+  aiProviderStatus,
+  aiApiKeys,
+  onUpdateAiApiKey,
+  aiAutocompleteEnabled,
+  onToggleAiAutocomplete,
+  onInsertAiCodeAtCursor,
+  onReplaceActiveFileWithAiCode,
+  onCreateFileWithAiCode,
 }) => {
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const consoleEndRef = useRef<HTMLDivElement>(null);
@@ -169,6 +195,18 @@ export const PreviewConsole: React.FC<PreviewConsoleProps> = ({
           >
             <Code2 className="w-3.5 h-3.5" />
             <span>Python</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onChangeRunnerMode('ai')}
+            className={`px-2.5 py-1 rounded-md text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap ${
+              runnerMode === 'ai'
+                ? 'bg-white dark:bg-slate-950 text-blue-700 dark:text-blue-400 shadow-xs'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+            }`}
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            <span>AI</span>
           </button>
         </div>
 
@@ -296,6 +334,21 @@ export const PreviewConsole: React.FC<PreviewConsoleProps> = ({
           onClearOutput={onClearPythonOutput}
           onEvalRepl={onEvalPythonRepl}
           onInstallPackage={onInstallPythonPackage}
+        />
+      ) : runnerMode === 'ai' ? (
+        <AiAssistantPanel
+          activeFile={activeFile}
+          projectFiles={files}
+          provider={aiProvider}
+          onChangeProvider={onChangeAiProvider}
+          providerStatus={aiProviderStatus}
+          aiApiKeys={aiApiKeys}
+          onUpdateAiApiKey={onUpdateAiApiKey}
+          autocompleteEnabled={aiAutocompleteEnabled}
+          onToggleAutocomplete={onToggleAiAutocomplete}
+          onInsertAtCursor={onInsertAiCodeAtCursor}
+          onReplaceActiveFile={onReplaceActiveFileWithAiCode}
+          onCreateFileWithContent={onCreateFileWithAiCode}
         />
       ) : (
         <>

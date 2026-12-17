@@ -22,6 +22,13 @@ import {
   syncWorkspaceFilesToDisk,
   type SyncFileInput,
 } from './server/workspaceRunner.ts';
+import {
+  getAiProviderStatus,
+  runAiAutocomplete,
+  runAiGenerate,
+  type AiGenerateMode,
+  type AiProvider,
+} from './server/aiService.ts';
 
 const GITHUB_API_BASE = 'https://api.github.com';
 const VALID_GITHUB_SEGMENT = /^[a-zA-Z0-9._-]+$/;
@@ -72,6 +79,26 @@ function validateSafeRelativePath(filePath: string): boolean {
   if (!filePath || filePath.startsWith('/') || filePath.includes('\\')) return false;
   const segments = filePath.split('/');
   return segments.every((seg) => seg.length > 0 && seg !== '.' && seg !== '..');
+}
+
+function encodeBranchPath(branch: string): string {
+  return branch
+    .split('/')
+    .filter((seg) => seg.length > 0)
+    .map(encodeURIComponent)
+    .join('/');
+}
+
+async function readGitHubErrorMessage(res: globalThis.Response, fallback: string): Promise<string> {
+  try {
+    const data = (await res.json()) as { message?: string };
+    if (typeof data.message === 'string' && data.message.trim()) {
+      return `${fallback}: ${data.message}`;
+    }
+  } catch {
+    // ignore JSON parse failure
+  }
+  return `${fallback} (${res.status})`;
 }
 
 async function githubFetch(
@@ -244,6 +271,39 @@ app.post('/api/github/repos', async (req, res) => {
   }
 });
 
+// 3b. List branches for a repository
+app.get('/api/github/repos/:owner/:repo/branches', async (req, res) => {
+  const token = extractBearerToken(req, res);
+  if (!token) return;
+
+  const { owner, repo } = req.params;
+  if (!VALID_GITHUB_SEGMENT.test(owner) || !VALID_GITHUB_SEGMENT.test(repo)) {
+    res.status(400).json({ error: 'Invalid owner or repository name' });
+    return;
+  }
+
+  try {
+    const branchesRes = await githubFetch(
+      token,
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/branches?per_page=100`
+    );
+    if (!branchesRes.ok) {
+      const errMsg = await readGitHubErrorMessage(branchesRes, 'Failed to load branches');
+      res.status(branchesRes.status).json({ error: errMsg });
+      return;
+    }
+    const data = (await branchesRes.json()) as Array<{ name?: string; protected?: boolean }>;
+    const branches = Array.isArray(data)
+      ? data
+          .filter((b) => typeof b.name === 'string' && b.name.length > 0)
+          .map((b) => ({ name: b.name as string, protected: Boolean(b.protected) }))
+      : [];
+    res.json({ branches });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load branches' });
+  }
+});
+
 // 4. Fetch repository file tree
 app.get('/api/github/repos/:owner/:repo/tree', async (req, res) => {
   const token = extractBearerToken(req, res);
@@ -277,7 +337,7 @@ app.get('/api/github/repos/:owner/:repo/tree', async (req, res) => {
 
     const refRes = await githubFetch(
       token,
-      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/ref/heads/${encodeURIComponent(branch)}`
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/ref/heads/${encodeBranchPath(branch)}`
     );
 
     if (refRes.status === 404 || refRes.status === 409) {
@@ -403,7 +463,7 @@ async function commitFilesToBranch(
 ): Promise<{ commitSha: string }> {
   const refRes = await githubFetch(
     token,
-    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/ref/heads/${encodeURIComponent(branch)}`
+    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/ref/heads/${encodeBranchPath(branch)}`
   );
 
   if (refRes.status === 404 || refRes.status === 409) {
@@ -426,7 +486,7 @@ async function commitFilesToBranch(
       }
     );
     if (!initRes.ok) {
-      throw new Error('Failed to initialize repository branch');
+      throw new Error(await readGitHubErrorMessage(initRes, 'Failed to initialize repository branch'));
     }
     if (upserts.length === 1) {
       const initData = (await initRes.json()) as { commit?: { sha?: string } };
@@ -436,7 +496,7 @@ async function commitFilesToBranch(
   }
 
   if (!refRes.ok) {
-    throw new Error('Failed to resolve branch reference');
+    throw new Error(await readGitHubErrorMessage(refRes, `Failed to resolve branch "${branch}"`));
   }
 
   const refData = (await refRes.json()) as { object?: { sha?: string } };
@@ -536,7 +596,7 @@ async function commitFilesToBranch(
 
   const updateRefRes = await githubFetch(
     token,
-    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/refs/heads/${encodeURIComponent(branch)}`,
+    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/refs/heads/${encodeBranchPath(branch)}`,
     {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
@@ -546,7 +606,9 @@ async function commitFilesToBranch(
     }
   );
   if (!updateRefRes.ok) {
-    throw new Error('Failed to advance branch pointer');
+    throw new Error(
+      await readGitHubErrorMessage(updateRefRes, `Failed to push commit to branch "${branch}"`)
+    );
   }
 
   return { commitSha: newCommitData.sha };
@@ -798,6 +860,155 @@ app.post('/api/lsp', async (req, res) => {
     ...(response || { jsonrpc: '2.0', id: body.id ?? null, result: null }),
     notifications,
   });
+});
+
+// 9. AI Assistant Proxy Routes (Gemini AI & Mistral AI)
+function extractOptionalHeaderKey(req: Request, headerName: string): string | undefined {
+  const raw = req.headers[headerName];
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 300 || /[\r\n]/.test(trimmed)) return undefined;
+  return trimmed;
+}
+
+app.get('/api/ai/status', (_req, res) => {
+  res.json({ providers: getAiProviderStatus() });
+});
+
+app.post('/api/ai/complete', async (req, res) => {
+  if (!isAllowedRequestOrigin(req)) {
+    res.status(403).json({ error: 'Forbidden origin' });
+    return;
+  }
+
+  const body = (req.body || {}) as {
+    provider?: string;
+    fileName?: string;
+    language?: string;
+    prefix?: string;
+    suffix?: string;
+  };
+
+  const provider: AiProvider = body.provider === 'mistral' ? 'mistral' : 'gemini';
+  const fileName = typeof body.fileName === 'string' ? body.fileName.slice(0, 200) : 'untitled.ts';
+  const language = typeof body.language === 'string' ? body.language.slice(0, 40) : 'typescript';
+  const prefix = typeof body.prefix === 'string' ? body.prefix : '';
+  const suffix = typeof body.suffix === 'string' ? body.suffix : '';
+  const apiKeyOverride = extractOptionalHeaderKey(
+    req,
+    provider === 'mistral' ? 'x-mistral-api-key' : 'x-gemini-api-key'
+  );
+
+  if (!prefix.trim() && !suffix.trim()) {
+    res.json({ completion: '', provider });
+    return;
+  }
+
+  try {
+    const result = await runAiAutocomplete({
+      provider,
+      fileName,
+      language,
+      prefix,
+      suffix,
+      apiKeyOverride,
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'AI autocomplete failed',
+    });
+  }
+});
+
+app.post('/api/ai/generate', async (req, res) => {
+  if (!isAllowedRequestOrigin(req)) {
+    res.status(403).json({ error: 'Forbidden origin' });
+    return;
+  }
+
+  const body = (req.body || {}) as {
+    provider?: string;
+    prompt?: string;
+    mode?: string;
+    activeFile?: { name?: string; language?: string; content?: string };
+    projectFiles?: Array<{ name?: string; language?: string }>;
+    history?: Array<{ role?: string; text?: string }>;
+  };
+
+  const provider: AiProvider = body.provider === 'mistral' ? 'mistral' : 'gemini';
+  const prompt = typeof body.prompt === 'string' ? body.prompt.trim().slice(0, 8000) : '';
+  if (!prompt) {
+    res.status(400).json({ error: 'Prompt is required' });
+    return;
+  }
+
+  const apiKeyOverride = extractOptionalHeaderKey(
+    req,
+    provider === 'mistral' ? 'x-mistral-api-key' : 'x-gemini-api-key'
+  );
+
+  const allowedModes: AiGenerateMode[] = ['generate', 'refactor', 'fix', 'explain'];
+  const mode: AiGenerateMode =
+    typeof body.mode === 'string' && allowedModes.includes(body.mode as AiGenerateMode)
+      ? (body.mode as AiGenerateMode)
+      : 'generate';
+
+  const activeFile =
+    body.activeFile &&
+    typeof body.activeFile.name === 'string' &&
+    typeof body.activeFile.content === 'string'
+      ? {
+          name: body.activeFile.name.slice(0, 200),
+          language:
+            typeof body.activeFile.language === 'string'
+              ? body.activeFile.language.slice(0, 40)
+              : 'plaintext',
+          content: body.activeFile.content.slice(0, 20_000),
+        }
+      : undefined;
+
+  const projectFiles = Array.isArray(body.projectFiles)
+    ? body.projectFiles
+        .filter((f) => f && typeof f.name === 'string')
+        .slice(0, 40)
+        .map((f) => ({
+          name: String(f.name).slice(0, 200),
+          language: typeof f.language === 'string' ? f.language.slice(0, 40) : 'plaintext',
+        }))
+    : undefined;
+
+  const history = Array.isArray(body.history)
+    ? body.history
+        .filter(
+          (m) =>
+            m &&
+            (m.role === 'user' || m.role === 'assistant') &&
+            typeof m.text === 'string'
+        )
+        .slice(-8)
+        .map((m) => ({
+          role: m.role as 'user' | 'assistant',
+          text: String(m.text).slice(0, 3000),
+        }))
+    : undefined;
+
+  try {
+    const result = await runAiGenerate({
+      provider,
+      prompt,
+      mode,
+      apiKeyOverride,
+      activeFile,
+      projectFiles,
+      history,
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'AI generation failed',
+    });
+  }
 });
 
 async function startServer() {

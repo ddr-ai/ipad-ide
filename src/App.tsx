@@ -14,6 +14,9 @@ import {
   X,
   Loader2,
   Check,
+  GitBranch,
+  MessageSquare,
+  AlertCircle,
 } from 'lucide-react';
 import {
   ConsoleEntry,
@@ -56,6 +59,12 @@ import {
   createWorkspaceSessionId,
   terminalClient,
 } from './utils/terminalClient';
+import {
+  AiApiKeys,
+  AiProvider,
+  AiProviderStatus,
+  fetchAiProviderStatus,
+} from './utils/aiClient';
 
 const STORAGE_THEME_KEY = 'ipad-ide:theme:v1';
 
@@ -115,18 +124,33 @@ export function App() {
   const [githubModalMode, setGithubModalMode] = useState<GitHubModalMode>('none');
   const pendingAuthIntentRef = useRef<AuthIntent>(null);
 
-  // Save (Commit & Push) modal state
+  // Save (Commit & Push) state
   const [saveModalOpen, setSaveModalOpen] = useState(false);
   const [commitMessage, setCommitMessage] = useState('Update from iPad IDE');
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saveSuccessNotice, setSaveSuccessNotice] = useState<string | null>(null);
+  const [saveErrorToast, setSaveErrorToast] = useState<string | null>(null);
   const [jumpTarget, setJumpTarget] = useState<{
     fileId: string;
     line: number;
     col: number;
     nonce: number;
   } | null>(null);
+
+  // AI Assistant (Gemini AI & Mistral AI) state — user-entered keys kept in memory only
+  const [aiProvider, setAiProvider] = useState<AiProvider>('gemini');
+  const [aiProviderStatus, setAiProviderStatus] = useState<AiProviderStatus | null>(null);
+  const [aiApiKeys, setAiApiKeys] = useState<AiApiKeys>({ gemini: '', mistral: '' });
+  const [aiAutocompleteEnabled, setAiAutocompleteEnabled] = useState<boolean>(true);
+  const [insertSnippetRequest, setInsertSnippetRequest] = useState<{
+    text: string;
+    nonce: number;
+  } | null>(null);
+
+  const handleUpdateAiApiKey = useCallback((provider: AiProvider, key: string) => {
+    setAiApiKeys((prev) => ({ ...prev, [provider]: key.trim() }));
+  }, []);
 
   const handlePostConnectIntent = useCallback((intent: AuthIntent) => {
     if (intent === 'create') {
@@ -241,6 +265,20 @@ export function App() {
     return () => {
       pythonRunner.terminate();
     };
+  }, []);
+
+  // Load server-side AI provider availability (Gemini AI & Mistral AI)
+  useEffect(() => {
+    void fetchAiProviderStatus()
+      .then((status) => {
+        setAiProviderStatus(status);
+        if (!status.gemini.configured && status.mistral.configured) {
+          setAiProvider('mistral');
+        }
+      })
+      .catch(() => {
+        // Non-fatal if offline
+      });
   }, []);
 
   const activeFile = useMemo(() => {
@@ -410,6 +448,19 @@ export function App() {
       handleRunPython();
       return;
     }
+    if (runnerMode === 'ai' && activeProject) {
+      const hasPkg = activeProject.files.some((f) => f.name === 'package.json');
+      const isPy = activeFile && (activeFile.language === 'python' || activeFile.name.endsWith('.py'));
+      if (isPy) {
+        handleRunPython();
+        return;
+      }
+      if (hasPkg) {
+        setRunnerMode('terminal');
+      } else {
+        setRunnerMode('web');
+      }
+    }
     if (runnerMode === 'terminal' && activeProject) {
       const pkgFile = activeProject.files.find((f) => f.name === 'package.json' && f.loaded);
       if (pkgFile) {
@@ -438,7 +489,7 @@ export function App() {
     if (viewMode === 'editor') {
       setViewMode('split');
     }
-  }, [runnerMode, handleRunPython, activeProject, handleRunTerminalCommand, viewMode]);
+  }, [runnerMode, handleRunPython, activeProject, activeFile, handleRunTerminalCommand, viewMode]);
 
   const openFiles = useMemo(() => {
     if (!activeProject) return [];
@@ -467,7 +518,85 @@ export function App() {
     };
   }, [activeProject]);
 
-  // Global Cmd/Ctrl+Enter to run, Cmd/Ctrl+S to open Save & Push (or Run in local workspace)
+  const buildAutoCommitMessage = useCallback(() => {
+    const names = [
+      ...pendingChanges.upserts.map((f) => f.name),
+      ...pendingChanges.deletes,
+    ];
+    if (names.length === 1) {
+      return `Update ${names[0]}`;
+    }
+    if (names.length <= 3) {
+      return `Update ${names.join(', ')}`;
+    }
+    return `Update ${names.length} files from iPad IDE`;
+  }, [pendingChanges]);
+
+  const pushChangesToGitHub = useCallback(
+    async (customMessage?: string) => {
+      if (!activeProject?.github || pendingChanges.total === 0 || saving) return;
+
+      setSaving(true);
+      setSaveError(null);
+      setSaveErrorToast(null);
+      try {
+        const { owner, repo, branch } = activeProject.github;
+        const message = (customMessage ?? buildAutoCommitMessage()).trim() || 'Update from iPad IDE';
+        const res = await fetch(
+          `/api/github/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/commit`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...getAuthHeaders(),
+            },
+            body: JSON.stringify({
+              branch,
+              message,
+              upserts: pendingChanges.upserts.map((f) => ({ path: f.name, content: f.content })),
+              deletes: pendingChanges.deletes,
+            }),
+          }
+        );
+
+        const data = (await res.json()) as {
+          ok?: boolean;
+          commitSha?: string;
+          error?: string;
+        };
+        if (!res.ok) {
+          throw new Error(data.error || 'Failed to commit and push changes');
+        }
+
+        setActiveProject((prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            deletedPaths: [],
+            files: prev.files.map((f) => ({
+              ...f,
+              isNew: false,
+              originalContent: f.loaded ? f.content : f.originalContent,
+            })),
+          };
+        });
+        setSaveModalOpen(false);
+        const shortSha = data.commitSha ? ` · ${data.commitSha.slice(0, 7)}` : '';
+        setSaveSuccessNotice(`Pushed to ${owner}/${repo} (${branch})${shortSha}`);
+        window.setTimeout(() => setSaveSuccessNotice(null), 4500);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Save failed';
+        setSaveError(msg);
+        setSaveErrorToast(msg);
+        window.setTimeout(() => setSaveErrorToast(null), 6000);
+      } finally {
+        setSaving(false);
+      }
+    },
+    [activeProject, buildAutoCommitMessage, getAuthHeaders, pendingChanges, saving]
+  );
+
+  // Global Cmd/Ctrl+Enter to run, Cmd/Ctrl+S to immediately Commit & Push (or Run in local workspace)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!activeProject) return;
@@ -476,9 +605,10 @@ export function App() {
         handleRun();
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
         e.preventDefault();
-        if (activeProject.github && pendingChanges.total > 0) {
-          setSaveError(null);
-          setSaveModalOpen(true);
+        if (activeProject.github) {
+          if (pendingChanges.total > 0) {
+            void pushChangesToGitHub();
+          }
         } else {
           handleRun();
         }
@@ -486,7 +616,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeProject, handleRun, pendingChanges.total]);
+  }, [activeProject, handleRun, pendingChanges.total, pushChangesToGitHub]);
 
   const fetchFileContent = useCallback(
     async (owner: string, repo: string, branch: string, filePath: string): Promise<string> => {
@@ -877,55 +1007,82 @@ export function App() {
 
   const handleSaveAndPush = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeProject?.github || pendingChanges.total === 0) return;
+    await pushChangesToGitHub(commitMessage);
+  };
 
-    setSaving(true);
-    setSaveError(null);
-    try {
-      const { owner, repo, branch } = activeProject.github;
-      const res = await fetch(
-        `/api/github/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/commit`,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...getAuthHeaders(),
-          },
-          body: JSON.stringify({
-            branch,
-            message: commitMessage.trim() || 'Update from iPad IDE',
-            upserts: pendingChanges.upserts.map((f) => ({ path: f.name, content: f.content })),
-            deletes: pendingChanges.deletes,
-          }),
-        }
-      );
+  const handleOpenAiAssistant = useCallback(() => {
+    setRunnerMode('ai');
+    if (viewMode === 'editor') {
+      setViewMode('split');
+    }
+  }, [viewMode]);
 
-      const data = (await res.json()) as { ok?: boolean; error?: string };
-      if (!res.ok) {
-        throw new Error(data.error || 'Failed to commit and push changes');
+  const handleInsertAiCodeAtCursor = useCallback((code: string) => {
+    setInsertSnippetRequest({ text: code, nonce: Date.now() });
+    if (viewMode === 'preview') {
+      setViewMode('split');
+    }
+  }, [viewMode]);
+
+  const handleReplaceActiveFileWithAiCode = useCallback(
+    (code: string) => {
+      if (!activeFile) return;
+      handleChangeContent(activeFile.id, code);
+      if (viewMode === 'preview') {
+        setViewMode('split');
       }
+    },
+    [activeFile, viewMode]
+  );
 
+  const handleCreateFileWithAiCode = useCallback(
+    (name: string, content: string) => {
+      const cleaned = name.trim().replace(/^\/+/, '');
+      if (!cleaned) return;
+      const lang = inferLanguage(cleaned);
       setActiveProject((prev) => {
         if (!prev) return prev;
+        const now = Date.now();
+        const existing = prev.files.find(
+          (f) => f.name.toLowerCase() === cleaned.toLowerCase()
+        );
+        if (existing) {
+          return {
+            ...prev,
+            activeFileId: existing.id,
+            openFileIds: prev.openFileIds.includes(existing.id)
+              ? prev.openFileIds
+              : [...prev.openFileIds, existing.id],
+            files: prev.files.map((f) =>
+              f.id === existing.id ? { ...f, content, loaded: true, updatedAt: now } : f
+            ),
+            updatedAt: now,
+          };
+        }
+        const newFile: IdeFile = {
+          id: `f-ai-${now}-${Math.random().toString(36).slice(2, 6)}`,
+          name: cleaned,
+          language: lang,
+          content,
+          loaded: true,
+          isNew: true,
+          updatedAt: now,
+        };
         return {
           ...prev,
-          deletedPaths: [],
-          files: prev.files.map((f) => ({
-            ...f,
-            isNew: false,
-            originalContent: f.loaded ? f.content : f.originalContent,
-          })),
+          files: [...prev.files, newFile],
+          openFileIds: [...prev.openFileIds, newFile.id],
+          activeFileId: newFile.id,
+          deletedPaths: prev.deletedPaths.filter((p) => p !== cleaned),
+          updatedAt: now,
         };
       });
-      setSaveModalOpen(false);
-      setSaveSuccessNotice(`Committed and pushed to ${owner}/${repo} (${branch})`);
-      window.setTimeout(() => setSaveSuccessNotice(null), 4000);
-    } catch (err) {
-      setSaveError(err instanceof Error ? err.message : 'Save failed');
-    } finally {
-      setSaving(false);
-    }
-  };
+      if (viewMode === 'preview') {
+        setViewMode('split');
+      }
+    },
+    [viewMode]
+  );
 
   const isTopRunBusy =
     (runnerMode === 'python' && (pythonStatus === 'loading' || pythonStatus === 'running')) ||
@@ -970,6 +1127,15 @@ export function App() {
                 <span className="text-slate-600 dark:text-slate-300 truncate font-medium">
                   {activeProject.github ? activeProject.github.fullName : activeProject.name}
                 </span>
+                {activeProject.github && (
+                  <span
+                    className="hidden sm:inline-flex items-center gap-1 text-xs font-mono text-slate-500 dark:text-slate-400 shrink-0"
+                    title={`Imported branch: ${activeProject.github.branch}`}
+                  >
+                    <GitBranch className="w-3 h-3" />
+                    <span>{activeProject.github.branch}</span>
+                  </span>
+                )}
               </>
             )}
           </div>
@@ -1049,22 +1215,39 @@ export function App() {
           )}
 
           {activeProject?.github && (
-            <button
-              type="button"
-              disabled={pendingChanges.total === 0}
-              onClick={() => {
-                setSaveError(null);
-                setSaveModalOpen(true);
-              }}
-              className="min-h-[38px] px-3.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-200 dark:disabled:bg-slate-800 disabled:text-slate-400 dark:disabled:text-slate-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
-              title="Commit and push all changes to GitHub"
-            >
-              <Save className="w-3.5 h-3.5" />
-              <span>Save</span>
-              {pendingChanges.total > 0 && (
-                <span className="font-mono tabular-nums">{pendingChanges.total}</span>
-              )}
-            </button>
+            <div className="inline-flex items-center shrink-0">
+              <button
+                type="button"
+                disabled={pendingChanges.total === 0 || saving}
+                onClick={() => void pushChangesToGitHub()}
+                className="min-h-[38px] px-3.5 rounded-l-lg bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-200 dark:disabled:bg-slate-800 disabled:text-slate-400 dark:disabled:text-slate-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                title={`Commit & push changes directly to ${activeProject.github.fullName} (${activeProject.github.branch})`}
+              >
+                {saving ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Save className="w-3.5 h-3.5" />
+                )}
+                <span>{saving ? 'Pushing...' : 'Save'}</span>
+                {pendingChanges.total > 0 && !saving && (
+                  <span className="font-mono tabular-nums">{pendingChanges.total}</span>
+                )}
+              </button>
+              <button
+                type="button"
+                disabled={pendingChanges.total === 0 || saving}
+                onClick={() => {
+                  setSaveError(null);
+                  setCommitMessage(buildAutoCommitMessage());
+                  setSaveModalOpen(true);
+                }}
+                className="min-h-[38px] px-2 rounded-r-lg border-l border-emerald-700/50 bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-200 dark:disabled:bg-slate-800 disabled:border-slate-300 dark:disabled:border-slate-700 disabled:text-slate-400 dark:disabled:text-slate-500 text-white inline-flex items-center justify-center transition-colors shrink-0"
+                title="Commit & push with custom commit message"
+                aria-label="Commit with custom message"
+              >
+                <MessageSquare className="w-3.5 h-3.5" />
+              </button>
+            </div>
           )}
 
           <PWAInstallButton />
@@ -1168,6 +1351,11 @@ export function App() {
                 activeFileId={activeProject.activeFileId}
                 theme={theme}
                 jumpTarget={jumpTarget}
+                insertSnippetRequest={insertSnippetRequest}
+                aiProvider={aiProvider}
+                aiApiKeys={aiApiKeys}
+                aiAutocompleteEnabled={aiAutocompleteEnabled}
+                onOpenAiAssistant={handleOpenAiAssistant}
                 onSelectTab={handleSelectFile}
                 onCloseTab={handleCloseTab}
                 onChangeContent={handleChangeContent}
@@ -1215,6 +1403,17 @@ export function App() {
                 }}
                 onEvalPythonRepl={handleEvalPythonRepl}
                 onInstallPythonPackage={handleInstallPythonPackage}
+                activeFile={activeFile}
+                aiProvider={aiProvider}
+                onChangeAiProvider={setAiProvider}
+                aiProviderStatus={aiProviderStatus}
+                aiApiKeys={aiApiKeys}
+                onUpdateAiApiKey={handleUpdateAiApiKey}
+                aiAutocompleteEnabled={aiAutocompleteEnabled}
+                onToggleAiAutocomplete={setAiAutocompleteEnabled}
+                onInsertAiCodeAtCursor={handleInsertAiCodeAtCursor}
+                onReplaceActiveFileWithAiCode={handleReplaceActiveFileWithAiCode}
+                onCreateFileWithAiCode={handleCreateFileWithAiCode}
               />
             )}
           </main>
@@ -1319,7 +1518,7 @@ export function App() {
         </div>
       )}
 
-      {/* Save Confirmation Toast */}
+      {/* Save Confirmation / Error Toasts */}
       {saveSuccessNotice && (
         <div
           role="status"
@@ -1327,6 +1526,24 @@ export function App() {
         >
           <Check className="w-4 h-4 shrink-0" />
           <span>{saveSuccessNotice}</span>
+        </div>
+      )}
+
+      {saveErrorToast && !saveModalOpen && (
+        <div
+          role="alert"
+          className="fixed bottom-4 right-4 z-50 max-w-md flex items-center gap-2 rounded-lg border border-red-300 dark:border-red-800 bg-red-50 dark:bg-red-950 px-3.5 py-2.5 text-xs font-medium text-red-900 dark:text-red-100 shadow-lg"
+        >
+          <AlertCircle className="w-4 h-4 shrink-0" />
+          <span className="flex-1">{saveErrorToast}</span>
+          <button
+            type="button"
+            onClick={() => setSaveErrorToast(null)}
+            className="p-0.5 text-red-600 dark:text-red-400"
+            aria-label="Dismiss error"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
         </div>
       )}
 

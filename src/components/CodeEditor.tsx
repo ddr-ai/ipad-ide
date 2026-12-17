@@ -2,16 +2,22 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Search,
   Sparkles,
+  Wand2,
   X,
   ChevronDown,
   ChevronUp,
   AlertCircle,
   AlertTriangle,
   ChevronsDownUp,
+  Loader2,
+  Check,
 } from 'lucide-react';
-import { Compartment, EditorState, Text } from '@codemirror/state';
+import { Compartment, EditorState, Prec, StateEffect, StateField, Text } from '@codemirror/state';
 import {
+  Decoration,
+  type DecorationSet,
   EditorView,
+  WidgetType,
   crosshairCursor,
   drawSelection,
   dropCursor,
@@ -77,6 +83,62 @@ import { lua } from '@codemirror/legacy-modes/mode/lua';
 import { CompletionItemKind, DiagnosticSeverity } from 'vscode-languageserver-types';
 import { IdeFile, ThemeMode } from '../types/ide';
 import { lspClient } from '../lsp/lspClient';
+import { AiApiKeys, AiProvider, requestAiAutocomplete } from '../utils/aiClient';
+
+interface GhostSuggestionState {
+  text: string;
+  pos: number;
+}
+
+const setGhostSuggestionEffect = StateEffect.define<GhostSuggestionState | null>();
+
+class GhostTextWidget extends WidgetType {
+  constructor(readonly text: string) {
+    super();
+  }
+
+  eq(other: GhostTextWidget): boolean {
+    return other.text === this.text;
+  }
+
+  toDOM(): HTMLElement {
+    const span = document.createElement('span');
+    span.className = 'opacity-45 italic pointer-events-none select-none whitespace-pre';
+    span.textContent = this.text;
+    return span;
+  }
+
+  ignoreEvent(): boolean {
+    return true;
+  }
+}
+
+const ghostSuggestionField = StateField.define<GhostSuggestionState | null>({
+  create() {
+    return null;
+  },
+  update(value, tr) {
+    for (const effect of tr.effects) {
+      if (effect.is(setGhostSuggestionEffect)) {
+        return effect.value;
+      }
+    }
+    if (tr.docChanged || tr.selection) {
+      return null;
+    }
+    return value;
+  },
+  provide: (field) =>
+    EditorView.decorations.from(field, (value): DecorationSet => {
+      if (!value || !value.text) return Decoration.none;
+      return Decoration.set([
+        Decoration.widget({
+          widget: new GhostTextWidget(value.text),
+          side: 1,
+        }).range(value.pos),
+      ]);
+    }),
+});
 
 interface CodeEditorProps {
   file: IdeFile | undefined;
@@ -85,6 +147,11 @@ interface CodeEditorProps {
   activeFileId: string;
   theme: ThemeMode;
   jumpTarget?: { fileId: string; line: number; col: number; nonce: number } | null;
+  insertSnippetRequest?: { text: string; nonce: number } | null;
+  aiProvider: AiProvider;
+  aiApiKeys: AiApiKeys;
+  aiAutocompleteEnabled: boolean;
+  onOpenAiAssistant?: () => void;
   onSelectTab: (fileId: string) => void;
   onCloseTab: (fileId: string) => void;
   onChangeContent: (fileId: string, content: string) => void;
@@ -363,6 +430,11 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
   activeFileId,
   theme,
   jumpTarget,
+  insertSnippetRequest,
+  aiProvider,
+  aiApiKeys,
+  aiAutocompleteEnabled,
+  onOpenAiAssistant,
   onSelectTab,
   onCloseTab,
   onChangeContent,
@@ -378,12 +450,20 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
   fileRef.current = file;
   const themeRef = useRef<ThemeMode>(theme);
   themeRef.current = theme;
+  const aiProviderRef = useRef<AiProvider>(aiProvider);
+  aiProviderRef.current = aiProvider;
+  const aiApiKeysRef = useRef<AiApiKeys>(aiApiKeys);
+  aiApiKeysRef.current = aiApiKeys;
+  const aiAutocompleteEnabledRef = useRef<boolean>(aiAutocompleteEnabled);
+  aiAutocompleteEnabledRef.current = aiAutocompleteEnabled;
   const onChangeContentRef = useRef(onChangeContent);
   onChangeContentRef.current = onChangeContent;
   const onNavigateRef = useRef(onNavigateToFile);
   onNavigateRef.current = onNavigateToFile;
   const applyingExternalRef = useRef(false);
   const lspDebounceRef = useRef<number | null>(null);
+  const aiDebounceRef = useRef<number | null>(null);
+  const aiAbortRef = useRef<AbortController | null>(null);
   const hasFile = Boolean(file);
 
   const [cursorInfo, setCursorInfo] = useState({ line: 1, col: 1 });
@@ -392,6 +472,102 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
   const [findText, setFindText] = useState('');
   const [replaceText, setReplaceText] = useState('');
   const [foldedAll, setFoldedAll] = useState(false);
+  const [aiCompleting, setAiCompleting] = useState(false);
+  const [hasGhostSuggestion, setHasGhostSuggestion] = useState(false);
+  const [aiNotice, setAiNotice] = useState<string | null>(null);
+
+  const triggerAiComplete = useCallback(async (explicit: boolean) => {
+    const view = viewRef.current;
+    const currentFile = fileRef.current;
+    if (!view || !currentFile || !currentFile.loaded) return;
+
+    const sel = view.state.selection.main;
+    if (!sel.empty) return;
+    const pos = sel.head;
+    const docText = view.state.doc.toString();
+    const prefix = docText.slice(0, pos);
+    const suffix = docText.slice(pos);
+
+    if (!explicit && prefix.trim().length < 6) return;
+
+    if (aiAbortRef.current) {
+      aiAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    aiAbortRef.current = controller;
+
+    setAiCompleting(true);
+    if (explicit) setAiNotice(null);
+
+    try {
+      const activeProvider = aiProviderRef.current;
+      const result = await requestAiAutocomplete(
+        {
+          provider: activeProvider,
+          fileName: currentFile.name,
+          language: currentFile.language,
+          prefix,
+          suffix,
+          apiKey: aiApiKeysRef.current[activeProvider],
+        },
+        controller.signal
+      );
+
+      if (controller.signal.aborted) return;
+      const latestView = viewRef.current;
+      if (!latestView || fileRef.current?.id !== currentFile.id) return;
+      if (latestView.state.selection.main.head !== pos) return;
+
+      if (result.completion) {
+        latestView.dispatch({
+          effects: setGhostSuggestionEffect.of({ text: result.completion, pos }),
+        });
+        setHasGhostSuggestion(true);
+      } else if (explicit) {
+        setAiNotice('No completion suggested at cursor.');
+        window.setTimeout(() => setAiNotice(null), 2500);
+      }
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      if (explicit) {
+        setAiNotice(err instanceof Error ? err.message : 'AI autocomplete failed');
+        window.setTimeout(() => setAiNotice(null), 4000);
+      }
+    } finally {
+      if (aiAbortRef.current === controller) {
+        aiAbortRef.current = null;
+      }
+      setAiCompleting(false);
+    }
+  }, []);
+
+  const triggerAiCompleteRef = useRef(triggerAiComplete);
+  triggerAiCompleteRef.current = triggerAiComplete;
+
+  const acceptGhostSuggestion = useCallback((): boolean => {
+    const view = viewRef.current;
+    if (!view) return false;
+    const ghost = view.state.field(ghostSuggestionField, false);
+    if (!ghost || !ghost.text) return false;
+    view.dispatch({
+      changes: { from: ghost.pos, to: ghost.pos, insert: ghost.text },
+      selection: { anchor: ghost.pos + ghost.text.length },
+      effects: setGhostSuggestionEffect.of(null),
+    });
+    setHasGhostSuggestion(false);
+    view.focus();
+    return true;
+  }, []);
+
+  const dismissGhostSuggestion = useCallback((): boolean => {
+    const view = viewRef.current;
+    if (!view) return false;
+    const ghost = view.state.field(ghostSuggestionField, false);
+    if (!ghost) return false;
+    view.dispatch({ effects: setGhostSuggestionEffect.of(null) });
+    setHasGhostSuggestion(false);
+    return true;
+  }, []);
 
   const matchCount = useMemo(() => {
     if (!file || !findText) return 0;
@@ -599,6 +775,49 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
       }
     };
 
+    const aiGhostKeymap = Prec.highest(
+      keymap.of([
+        {
+          key: 'Tab',
+          run: (view) => {
+            const ghost = view.state.field(ghostSuggestionField, false);
+            if (!ghost || !ghost.text) return false;
+            view.dispatch({
+              changes: { from: ghost.pos, to: ghost.pos, insert: ghost.text },
+              selection: { anchor: ghost.pos + ghost.text.length },
+              effects: setGhostSuggestionEffect.of(null),
+            });
+            setHasGhostSuggestion(false);
+            return true;
+          },
+        },
+        {
+          key: 'Escape',
+          run: (view) => {
+            const ghost = view.state.field(ghostSuggestionField, false);
+            if (!ghost) return false;
+            view.dispatch({ effects: setGhostSuggestionEffect.of(null) });
+            setHasGhostSuggestion(false);
+            return true;
+          },
+        },
+        {
+          key: 'Alt-/',
+          run: () => {
+            void triggerAiCompleteRef.current(true);
+            return true;
+          },
+        },
+        {
+          key: 'Alt-Space',
+          run: () => {
+            void triggerAiCompleteRef.current(true);
+            return true;
+          },
+        },
+      ])
+    );
+
     const customKeymap = keymap.of([
       {
         key: 'Mod-f',
@@ -650,6 +869,8 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
         lintGutter(),
         lspLinter,
         lspHover,
+        ghostSuggestionField,
+        aiGhostKeymap,
         customKeymap,
         keymap.of([
           ...closeBracketsKeymap,
@@ -682,6 +903,8 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
               line: line.number,
               col: head - line.from + 1,
             });
+            const ghost = update.state.field(ghostSuggestionField, false);
+            setHasGhostSuggestion(Boolean(ghost && ghost.text));
           }
           if (update.docChanged && !applyingExternalRef.current) {
             const currentFile = fileRef.current;
@@ -694,6 +917,15 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
               lspDebounceRef.current = window.setTimeout(() => {
                 void lspClient.didChange(currentFile.name, nextText).catch(() => {});
               }, 180);
+
+              if (aiDebounceRef.current !== null) {
+                window.clearTimeout(aiDebounceRef.current);
+              }
+              if (aiAutocompleteEnabledRef.current) {
+                aiDebounceRef.current = window.setTimeout(() => {
+                  void triggerAiCompleteRef.current(false);
+                }, 950);
+              }
             }
           }
         }),
@@ -706,6 +938,12 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
     return () => {
       if (lspDebounceRef.current !== null) {
         window.clearTimeout(lspDebounceRef.current);
+      }
+      if (aiDebounceRef.current !== null) {
+        window.clearTimeout(aiDebounceRef.current);
+      }
+      if (aiAbortRef.current) {
+        aiAbortRef.current.abort();
       }
       view.destroy();
       viewRef.current = null;
@@ -774,6 +1012,20 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
     });
     view.dispatch({ effects: setSearchQuery.of(query) });
   }, [findText, replaceText, file?.id]);
+
+  // Insert AI-generated snippet at cursor when requested from AI Assistant Panel
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view || !insertSnippetRequest || !file?.loaded) return;
+    const sel = view.state.selection.main;
+    view.dispatch({
+      changes: { from: sel.from, to: sel.to, insert: insertSnippetRequest.text },
+      selection: { anchor: sel.from + insertSnippetRequest.text.length },
+      effects: setGhostSuggestionEffect.of(null),
+    });
+    setHasGhostSuggestion(false);
+    view.focus();
+  }, [insertSnippetRequest, file?.loaded]);
 
   const insertAtCursor = useCallback((text: string, cursorOffset?: number) => {
     const view = viewRef.current;
@@ -945,6 +1197,31 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
           </button>
           <button
             type="button"
+            disabled={aiCompleting}
+            onClick={() => void triggerAiComplete(true)}
+            className="min-h-[32px] px-2.5 rounded-md inline-flex items-center gap-1.5 text-xs font-medium text-blue-700 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-500/15 transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
+            title={`Trigger ${aiProvider === 'mistral' ? 'Mistral' : 'Gemini'} AI autocomplete (Alt+/)`}
+          >
+            {aiCompleting ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Wand2 className="w-3.5 h-3.5" />
+            )}
+            <span className="hidden md:inline">AI Complete</span>
+          </button>
+          {onOpenAiAssistant && (
+            <button
+              type="button"
+              onClick={onOpenAiAssistant}
+              className="min-h-[32px] px-2.5 rounded-md inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+              title="Open AI Code Assistant"
+            >
+              <Sparkles className="w-3.5 h-3.5 text-blue-500" />
+              <span className="hidden lg:inline">AI</span>
+            </button>
+          )}
+          <button
+            type="button"
             onClick={() => void handleFormat()}
             className="min-h-[32px] px-2.5 rounded-md inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
             title="Format document via Language Server"
@@ -954,6 +1231,20 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
           </button>
         </div>
       </div>
+
+      {aiNotice && (
+        <div className="px-3 py-1.5 border-b border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/30 text-xs text-amber-800 dark:text-amber-200 flex items-center justify-between gap-2">
+          <span className="truncate">{aiNotice}</span>
+          <button
+            type="button"
+            onClick={() => setAiNotice(null)}
+            className="p-0.5 text-amber-600 dark:text-amber-400"
+            aria-label="Dismiss AI notice"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Collapsible Find & Replace Bar */}
       {showFind && (
@@ -1036,6 +1327,27 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
         role="toolbar"
         aria-label="Quick code symbols"
       >
+        {hasGhostSuggestion && (
+          <>
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => acceptGhostSuggestion()}
+              className="min-h-[40px] px-3 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            >
+              <Check className="w-3.5 h-3.5" />
+              <span>Accept AI (Tab)</span>
+            </button>
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => dismissGhostSuggestion()}
+              className="min-h-[40px] px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-xs font-medium whitespace-nowrap shrink-0"
+            >
+              Dismiss
+            </button>
+          </>
+        )}
         {TOUCH_KEYS.map((keyItem) => (
           <button
             key={keyItem.label}
