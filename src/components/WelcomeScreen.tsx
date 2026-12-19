@@ -15,7 +15,7 @@ interface WelcomeScreenProps {
   connecting: boolean;
   user: GitHubUser | null;
   authError: string | null;
-  onSavePatToken: (token: string) => Promise<boolean>;
+  onSavePatToken: (token: string, remember: boolean) => Promise<boolean>;
   onDisconnectGitHub: () => void;
   onImportRepo: () => void;
   onCreateRepo: () => void;
@@ -41,11 +41,12 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
 }) => {
   const [patInput, setPatInput] = useState('');
   const [showPat, setShowPat] = useState(false);
+  const [rememberToken, setRememberToken] = useState(true);
 
   const handleSubmitPat = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!patInput.trim() || connecting) return;
-    const ok = await onSavePatToken(patInput);
+    const ok = await onSavePatToken(patInput, rememberToken);
     if (ok) {
       setPatInput('');
       setShowPat(false);
@@ -113,8 +114,20 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
               </button>
             </div>
 
+            <label className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={rememberToken}
+                onChange={(e) => setRememberToken(e.target.checked)}
+                className="rounded border-slate-300 dark:border-slate-700 text-blue-600 focus:ring-blue-500"
+              />
+              <span>Remember token on this device (encrypted HttpOnly cookie)</span>
+            </label>
+
             <p className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
-              Stored only in browser memory for this session and cleared on refresh or disconnect.
+              {rememberToken
+                ? 'Your token is encrypted and stored in a secure HttpOnly cookie so you stay signed in across reloads until you clear it.'
+                : 'Kept only in browser memory for this tab session and cleared on refresh.'}{' '}
               Needs classic <code className="font-mono">repo</code> scope or fine-grained Contents
               access.
             </p>

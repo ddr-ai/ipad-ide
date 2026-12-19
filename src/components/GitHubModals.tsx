@@ -23,7 +23,7 @@ interface GitHubModalsProps {
   authError?: string | null;
   getAuthHeaders: () => Record<string, string>;
   onClose: () => void;
-  onConnectToken: (token: string) => Promise<boolean>;
+  onConnectToken: (token: string, remember: boolean) => Promise<boolean>;
   onCreateRepo: (params: {
     name: string;
     description: string;
@@ -54,6 +54,7 @@ export const GitHubModals: React.FC<GitHubModalsProps> = ({
   // PAT modal state
   const [patInput, setPatInput] = useState('');
   const [showPat, setShowPat] = useState(false);
+  const [rememberToken, setRememberToken] = useState(true);
 
   // Create Repo form state
   const [newName, setNewName] = useState('');
@@ -105,7 +106,7 @@ export const GitHubModals: React.FC<GitHubModalsProps> = ({
 
   const handlePatSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const ok = await onConnectToken(patInput);
+    const ok = await onConnectToken(patInput, rememberToken);
     if (ok) {
       setPatInput('');
       setShowPat(false);
@@ -321,8 +322,7 @@ export const GitHubModals: React.FC<GitHubModalsProps> = ({
 
           <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-300 mb-4">
             Paste a GitHub Personal Access Token (classic <code className="font-mono">repo</code>{' '}
-            scope or fine-grained token with Contents access). Your token is kept only in browser
-            memory for this tab session and cleared when you disconnect or refresh.
+            scope or fine-grained token with Contents access).
           </p>
 
           <form onSubmit={handlePatSubmit} className="space-y-4">
@@ -351,6 +351,16 @@ export const GitHubModals: React.FC<GitHubModalsProps> = ({
                 </button>
               </div>
             </div>
+
+            <label className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={rememberToken}
+                onChange={(e) => setRememberToken(e.target.checked)}
+                className="rounded border-slate-300 dark:border-slate-700 text-blue-600 focus:ring-blue-500"
+              />
+              <span>Remember token on this device (encrypted HttpOnly cookie)</span>
+            </label>
 
             {authError && (
               <p role="alert" className="text-xs text-red-600 dark:text-red-400">

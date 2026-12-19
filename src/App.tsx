@@ -203,9 +203,9 @@ export function App() {
     }
   };
 
-  const handleConnectToken = async (rawToken: string): Promise<boolean> => {
+  const handleConnectToken = async (rawToken: string, remember = true): Promise<boolean> => {
     const intent = pendingAuthIntentRef.current;
-    const ok = await connectWithToken(rawToken, intent);
+    const ok = await connectWithToken(rawToken, intent, remember);
     if (ok) {
       pendingAuthIntentRef.current = null;
       if (!intent) {
@@ -1480,7 +1480,7 @@ export function App() {
             connecting={connecting}
             user={user}
             authError={authError}
-            onSavePatToken={(pat) => connectWithToken(pat, null)}
+            onSavePatToken={(pat, remember) => connectWithToken(pat, null, remember)}
             onDisconnectGitHub={handleDisconnect}
             onImportRepo={() => requestGitHubAction('import')}
             onCreateRepo={() => requestGitHubAction('create')}

@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import cookieParser from 'cookie-parser';
 import express, { type Request, type Response } from 'express';
 import { WebSocketServer } from 'ws';
 import {
@@ -32,14 +33,90 @@ import {
 
 const GITHUB_API_BASE = 'https://api.github.com';
 const VALID_GITHUB_SEGMENT = /^[a-zA-Z0-9._-]+$/;
+const PAT_COOKIE_NAME = 'ipad_ide_gh_pat';
+const PAT_COOKIE_MAX_AGE_SECONDS = 60 * 60 * 24 * 30; // 30 days
+
+// Derive AES-256-GCM key from SESSION_SECRET or ephemeral per-process fallback
+const PAT_COOKIE_KEY = crypto
+  .createHash('sha256')
+  .update(process.env['SESSION_SECRET'] || crypto.randomBytes(32).toString('hex'))
+  .digest();
 
 const app = express();
 app.set('trust proxy', 1);
+app.use(cookieParser());
 app.use(express.json({ limit: '10mb' }));
+
+function isValidPatFormat(token: string): boolean {
+  return Boolean(token && token.length <= 300 && !/[\r\n]/.test(token));
+}
+
+function encryptPatCookieValue(token: string): string {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', PAT_COOKIE_KEY, iv);
+  const encrypted = Buffer.concat([cipher.update(token, 'utf8'), cipher.final()]);
+  const authTag = cipher.getAuthTag();
+  return `${iv.toString('base64url')}.${authTag.toString('base64url')}.${encrypted.toString('base64url')}`;
+}
+
+function decryptPatCookieValue(rawValue: unknown): string | null {
+  if (typeof rawValue !== 'string' || !rawValue) return null;
+  const parts = rawValue.split('.');
+  if (parts.length !== 3) return null;
+  try {
+    const iv = Buffer.from(parts[0], 'base64url');
+    const authTag = Buffer.from(parts[1], 'base64url');
+    const ciphertext = Buffer.from(parts[2], 'base64url');
+    if (iv.length !== 12 || authTag.length !== 16) return null;
+    const decipher = crypto.createDecipheriv('aes-256-gcm', PAT_COOKIE_KEY, iv);
+    decipher.setAuthTag(authTag);
+    const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
+    return isValidPatFormat(decrypted) ? decrypted : null;
+  } catch {
+    return null;
+  }
+}
+
+function isHttpsRequest(req: Request): boolean {
+  const proto = req.headers['x-forwarded-proto'];
+  const firstProto = Array.isArray(proto) ? proto[0] : proto;
+  return Boolean(req.secure || firstProto?.split(',')[0]?.trim() === 'https');
+}
+
+function buildPatCookieHeader(req: Request, value: string, maxAgeSeconds: number): string {
+  const https = isHttpsRequest(req);
+  const parts = [
+    `${PAT_COOKIE_NAME}=${value}`,
+    'Path=/',
+    `Max-Age=${maxAgeSeconds}`,
+    'HttpOnly',
+    https ? 'SameSite=None' : 'SameSite=Lax',
+  ];
+  if (https) {
+    parts.push('Secure', 'Partitioned');
+  }
+  return parts.join('; ');
+}
+
+function setPatCookie(req: Request, res: Response, token: string): void {
+  const encrypted = encryptPatCookieValue(token);
+  res.setHeader('Set-Cookie', buildPatCookieHeader(req, encrypted, PAT_COOKIE_MAX_AGE_SECONDS));
+}
+
+function clearPatCookie(req: Request, res: Response): void {
+  res.setHeader('Set-Cookie', buildPatCookieHeader(req, '', 0));
+}
 
 function isAllowedRequestOrigin(req: Request | http.IncomingMessage): boolean {
   const originHeader = req.headers.origin;
-  if (!originHeader) return true;
+  const customHeader = req.headers['x-requested-with'];
+  const hasCustomHeader = customHeader === 'ipad-ide';
+  const rawCookie = req.headers.cookie || '';
+  const hasPatCookie = rawCookie.includes(`${PAT_COOKIE_NAME}=`);
+
+  if (!originHeader) {
+    return hasPatCookie ? hasCustomHeader : true;
+  }
 
   const allowedOrigins = new Set<string>();
   const appUrl = process.env['APP_URL'];
@@ -61,18 +138,35 @@ function isAllowedRequestOrigin(req: Request | http.IncomingMessage): boolean {
   return allowedOrigins.has(originHeader);
 }
 
-function extractBearerToken(req: Request, res: Response): string | null {
+function resolveGitHubToken(req: Request): { token: string; source: 'header' | 'cookie' | 'env' } | null {
   const auth = req.headers.authorization;
-  if (typeof auth !== 'string' || !auth.startsWith('Bearer ')) {
+  if (typeof auth === 'string' && auth.startsWith('Bearer ')) {
+    const headerToken = auth.slice(7).trim();
+    if (isValidPatFormat(headerToken)) {
+      return { token: headerToken, source: 'header' };
+    }
+  }
+
+  const cookieToken = decryptPatCookieValue(req.cookies?.[PAT_COOKIE_NAME]);
+  if (cookieToken) {
+    return { token: cookieToken, source: 'cookie' };
+  }
+
+  const envToken = (process.env['GITHUB_PAT'] || '').trim();
+  if (isValidPatFormat(envToken)) {
+    return { token: envToken, source: 'env' };
+  }
+
+  return null;
+}
+
+function extractBearerToken(req: Request, res: Response): string | null {
+  const resolved = resolveGitHubToken(req);
+  if (!resolved) {
     res.status(401).json({ error: 'GitHub Personal Access Token required' });
     return null;
   }
-  const token = auth.slice(7).trim();
-  if (!token || token.length > 300 || /[\r\n]/.test(token)) {
-    res.status(401).json({ error: 'Invalid GitHub token format' });
-    return null;
-  }
-  return token;
+  return resolved.token;
 }
 
 function validateSafeRelativePath(filePath: string): boolean {
@@ -118,7 +212,44 @@ async function githubFetch(
   });
 }
 
-// 1. Verify GitHub Personal Access Token (stateless — never stored on server)
+// 1a. Restore saved GitHub PAT session from encrypted HttpOnly cookie or server secret
+app.get('/api/github/session', async (req, res) => {
+  const resolved = resolveGitHubToken(req);
+  if (!resolved) {
+    res.json({ connected: false, user: null, persisted: false, source: 'none' });
+    return;
+  }
+
+  try {
+    const userRes = await githubFetch(resolved.token, '/user');
+    if (!userRes.ok) {
+      if (resolved.source === 'cookie') {
+        clearPatCookie(req, res);
+      }
+      res.json({ connected: false, user: null, persisted: false, source: 'none' });
+      return;
+    }
+    const user = (await userRes.json()) as {
+      login: string;
+      name: string | null;
+      avatar_url: string;
+    };
+    res.json({
+      connected: true,
+      persisted: resolved.source === 'cookie' || resolved.source === 'env',
+      source: resolved.source,
+      user: {
+        login: user.login,
+        name: user.name,
+        avatarUrl: user.avatar_url,
+      },
+    });
+  } catch {
+    res.json({ connected: false, user: null, persisted: false, source: 'none' });
+  }
+});
+
+// 1b. Verify GitHub Personal Access Token and optionally persist in an encrypted HttpOnly cookie
 app.post('/api/github/verify', async (req, res) => {
   if (!isAllowedRequestOrigin(req)) {
     res.status(403).json({ error: 'Forbidden origin' });
@@ -126,6 +257,9 @@ app.post('/api/github/verify', async (req, res) => {
   }
   const token = extractBearerToken(req, res);
   if (!token) return;
+
+  const body = (req.body || {}) as { remember?: boolean };
+  const remember = body.remember !== false;
 
   try {
     const userRes = await githubFetch(token, '/user');
@@ -143,7 +277,15 @@ app.post('/api/github/verify', async (req, res) => {
       name: string | null;
       avatar_url: string;
     };
+
+    if (remember) {
+      setPatCookie(req, res, token);
+    } else {
+      clearPatCookie(req, res);
+    }
+
     res.json({
+      persisted: remember,
       user: {
         login: user.login,
         name: user.name,
@@ -155,6 +297,16 @@ app.post('/api/github/verify', async (req, res) => {
       error: err instanceof Error ? err.message : 'Failed to reach GitHub API',
     });
   }
+});
+
+// 1c. Clear stored GitHub PAT cookie
+app.post('/api/github/logout', (req, res) => {
+  if (!isAllowedRequestOrigin(req)) {
+    res.status(403).json({ error: 'Forbidden origin' });
+    return;
+  }
+  clearPatCookie(req, res);
+  res.json({ ok: true });
 });
 
 // 2. List repositories for PAT owner
